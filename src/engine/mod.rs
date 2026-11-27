@@ -15,6 +15,7 @@ pub mod metrics;
 #[cfg(feature = "vision")]
 pub mod multimodal;
 pub mod ram_cache;
+pub mod ranker;
 pub mod reasoning;
 pub mod residency;
 pub mod scorer;
@@ -30,6 +31,7 @@ pub use metrics::Metrics;
 #[cfg(feature = "vision")]
 pub use multimodal::{ContentPart, MultimodalMessage};
 pub use ram_cache::RamCache;
+pub use ranker::{Ranker, RankerInfo};
 pub use residency::{ensure_loaded, resident_key};
 pub use scorer::{Scorer, ScorerConfig};
 pub use streaming::{GenerateParams, GenerateResult};

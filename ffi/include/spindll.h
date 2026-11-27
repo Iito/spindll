@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 //
-// spindll C API: score text with a small language model, for keyboards and
-// other apps that rank text instead of generating it.
+// spindll C API: score text with a small language model, or words with a
+// much smaller ranker, for keyboards and other apps that rank text instead
+// of generating it.
 //
 // Errors: functions return NULL or a negative number on failure, and
 // spindll_last_error() describes the most recent failure on the calling
 // thread. That string stays valid until the next failure on the same thread.
 //
-// Threads: a scorer runs its calls one at a time, so it can be shared across
-// threads. Token ids are int32_t. A "token flags" array holds one bool per
+// Threads: a scorer or a ranker runs its calls one at a time, so it can be
+// shared across threads. Token ids are int32_t. A "token flags" array holds one bool per
 // token id: spindll_scorer_n_vocab() entries.
 //
 // Pointers: every pointer must be valid for the length documented next to
@@ -102,6 +103,78 @@ int32_t spindll_scorer_score(SpindllScorer *scorer, const char *const *texts, in
 int32_t spindll_scorer_extend_greedy(SpindllScorer *scorer, const int32_t *starts, int32_t count,
                                      int32_t max_steps, const bool *keep_going, int32_t *tokens,
                                      int32_t *lengths);
+
+// Ranker: a few-MB model that scores how well a word fits after a context.
+// The file stays memory-mapped. The caller does everything that touches
+// text; the ranker takes numbers.
+//
+// A word, or a context token, is its n-gram bucket ids (each below
+// `buckets`). `count` words are passed as two arrays: `offsets` holds
+// count + 1 entries, never NULL, and word i is ids[offsets[i]] up to
+// ids[offsets[i + 1]], not included.
+
+typedef struct SpindllRanker SpindllRanker;
+
+/// Shape of a ranker, from its file header.
+typedef struct SpindllRankerInfo {
+    uint32_t buckets;
+    /// Width of the context vector.
+    uint32_t dim;
+    uint32_t layers;
+    /// Context tokens the model reads: the most recent ones.
+    uint32_t ctx_len;
+    /// N-grams the model was trained to read per word.
+    uint32_t max_ngrams;
+    /// Features per word.
+    uint32_t n_feat;
+    uint32_t n_lang;
+    /// Experts in the head; 0 for a single dense head.
+    uint32_t experts;
+    /// Hidden units of the shared head.
+    uint32_t hidden;
+    /// Hidden units of each expert, or of the dense head.
+    uint32_t expert_hidden;
+    /// Whether an always-on head adds to the chosen expert's score.
+    bool has_shared;
+} SpindllRankerInfo;
+
+/// Maps a .rank file (TKR3 or TKR4). Returns NULL on failure, including a
+/// file whose length differs from what its header describes.
+SpindllRanker *spindll_ranker_load(const char *path);
+
+/// Frees the ranker and unmaps its file. NULL is a no-op.
+void spindll_ranker_free(SpindllRanker *ranker);
+
+/// Fills `info`. Returns 0, or -1.
+int32_t spindll_ranker_info(const SpindllRanker *ranker, SpindllRankerInfo *info);
+
+/// Makes `count` tokens (at least one; the last ctx_len are read) the
+/// context for later calls. Bit l of `languages` enables language l. `heads`
+/// is the number of attention heads, which the file doesn't record.
+/// Returns 0, or -1.
+int32_t spindll_ranker_set_context(SpindllRanker *ranker, const uint32_t *ids, const uint32_t *offsets,
+                                   int32_t count, uint32_t languages, int32_t heads);
+
+/// Writes the context vector, `dim` values, to `vector`. Returns the expert
+/// chosen for this context (0 for a dense head), or -1 if no context is set.
+int32_t spindll_ranker_context(SpindllRanker *ranker, float *vector);
+
+/// Writes to `scores` how well each of `count` words fits after the context.
+/// `features` holds n_feat values per word. Returns 0, or -1.
+int32_t spindll_ranker_score(SpindllRanker *ranker, const uint32_t *ids, const uint32_t *offsets,
+                             int32_t count, const float *features, float *scores);
+
+/// Prepares a fixed list of `count` words, with n_feat `features` each, for
+/// spindll_ranker_shortlist_scores. It replaces the previous list and costs
+/// count * (dim + n_feat + 1) floats; an empty list frees them.
+/// Returns 0, or -1.
+int32_t spindll_ranker_build_shortlist(SpindllRanker *ranker, const uint32_t *ids,
+                                       const uint32_t *offsets, int32_t count, const float *features);
+
+/// Scores every shortlist word after the current context, as
+/// spindll_ranker_score would but all at once. `scores` holds `capacity`
+/// entries, at least the shortlist's count. Returns the count, or -1.
+int32_t spindll_ranker_shortlist_scores(SpindllRanker *ranker, float *scores, int32_t capacity);
 
 #ifdef __cplusplus
 }
