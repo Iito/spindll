@@ -45,3 +45,25 @@ model costs about 12 MB.
 - **The memory budget comes from `os_proc_available_memory()`.** iOS
   terminates a process at its jetsam limit, far below physical RAM, so the
   budget is the headroom under that limit, not total RAM.
+
+## Word ranker for keyboards
+
+Next to the `Scorer`, spindll has a `Ranker`: a small memory-mapped model that
+scores a shortlist of candidate words for a keyboard (`.rank` files, formats
+TKR3 and TKR4). It is reached through the C API (`spindll_ranker_*` in
+`spindll.h`) and `SpindllKit.Ranker`.
+
+The caller keeps everything that touches text (tokens, n-gram hashing, word
+features) and passes ids and feature rows, so the same Swift code can feed it
+on any platform.
+
+- **Memory-mapped.** Embeddings are read in place as the quantized integers
+  they are stored as, and the other tensors as 16-bit floats widened when
+  used. A 4.5 MB model copied into arrays took about 9 MB of a keyboard
+  extension's ~76 MB; mapped, it takes about 1.5 MB, most of it the
+  2000-word shortlist.
+- **Accelerate on Apple targets.** The shortlist path uses BLAS from
+  Accelerate. Elsewhere it uses plain loops.
+- **Measured in TsumuKey** (iPhone 16 Pro Max, replacing an equivalent
+  pure-Swift ranker): about 4 MB lower footprint while typing and 7-9 MB lower
+  at load.

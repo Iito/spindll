@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **A memory-mapped word `Ranker` for keyboards, with a C API and `SpindllKit.Ranker`** — scores a shortlist of candidate words from `.rank` files (TKR3 and TKR4). The file stays mapped and is read in place, so a 4.5 MB model takes about 1.5 MB of a keyboard extension's ~76 MB, against about 9 MB when copied into arrays. The caller keeps tokenizing, n-gram hashing and word features and passes ids and feature rows. On Apple targets the shortlist path uses Accelerate's BLAS. See `docs/IOS.md`.
+
 ## [0.10.0] - 2026-08-28
 
 ### Added
