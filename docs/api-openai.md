@@ -23,14 +23,68 @@ curl http://localhost:8080/v1/models
 {
   "object": "list",
   "data": [
-    {"id": "ollama/llama3.1/8b.gguf", "object": "model", "owned_by": "spindll"}
+    {
+      "id": "ollama/llama3.1/8b.gguf",
+      "object": "model",
+      "owned_by": "spindll",
+      "created": 1767225600,
+      "architecture": "llama",
+      "context_length": 131072,
+      "format": "gguf",
+      "size_bytes": 4920000000,
+      "capabilities": {"chat": true, "completions": true, "embeddings": true}
+    }
   ]
 }
 ```
 
+Each item has the standard `id`, `object`, `created` (when the model was downloaded or imported, in Unix seconds) and `owned_by`, plus:
+
+| Field | Notes |
+|-------|-------|
+| `architecture` | Omitted when unknown |
+| `context_length` | Trained context size from the registry, not the loaded size. Omitted when 0, which is always the case for MLX |
+| `format` | `"gguf"` or `"mlx"` |
+| `size_bytes` | Size on disk |
+| `capabilities` | `chat`, `completions` and `embeddings` are `true` for every model; nothing checks what the model supports |
+
+## GET /v1/models/{id}
+
+One model, in the same shape as a `/v1/models` item. `{id}` must be the exact registry key from `/v1/models`, URL-encoded. Aliases such as `llama3.1:8b` are not resolved here.
+
+```bash
+curl http://localhost:8080/v1/models/ollama%2Fllama3.1%2F8b.gguf
+```
+
+An unknown id returns 404:
+
+```json
+{"error": {"message": "model not found", "type": "invalid_request_error"}}
+```
+
+## GET /v1/status
+
+```bash
+curl http://localhost:8080/v1/status
+```
+
+```json
+{
+  "status": "ok",
+  "version": "0.10.0",
+  "models": {
+    "total": 2,
+    "loaded": 1,
+    "loaded_models": ["ollama/llama3.1/8b.gguf"]
+  }
+}
+```
+
+`version` is the server's version. `total` counts the models in the store, and `loaded_models` lists the keys of the models in memory.
+
 ## POST /v1/chat/completions
 
-### Streaming (default)
+### Streaming
 
 ```bash
 curl -N -X POST http://localhost:8080/v1/chat/completions \
@@ -43,6 +97,8 @@ curl -N -X POST http://localhost:8080/v1/chat/completions \
 ```
 
 ```
+data: {"object":"chat.completion.chunk","model":"llama3.1:8b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
 data: {"object":"chat.completion.chunk","model":"llama3.1:8b","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}
 
 data: {"object":"chat.completion.chunk","model":"llama3.1:8b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
@@ -50,7 +106,9 @@ data: {"object":"chat.completion.chunk","model":"llama3.1:8b","choices":[{"index
 data: [DONE]
 ```
 
-### Non-streaming
+The first chunk carries only `delta.role`. A streamed response has no `usage` unless the request sets `"stream_options": {"include_usage": true}`. Then one more chunk, with `"choices": []` and the `usage` object, arrives just before `[DONE]`.
+
+### Non-streaming (default)
 
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions \
@@ -87,7 +145,8 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 |-------|------|----------|---------|
 | `model` | string | yes | |
 | `messages` | array of `{role, content}` | yes | |
-| `stream` | boolean | no | true |
+| `stream` | boolean | no | false |
+| `stream_options.include_usage` | boolean | no | false |
 | `max_tokens` | integer | no | 512 |
 | `temperature` | float | no | 0.8 |
 | `top_p` | float | no | 0.95 |
@@ -95,9 +154,32 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 | `tools` | array of tool objects | no | |
 | `tool_choice` | string or object | no | `"auto"` when tools present |
 
+Other fields are ignored. That includes `stop`: stop sequences are not supported on this endpoint.
+
+### Images (`vision` feature)
+
+A message's `content` can also be an array of `text` and `image_url` parts. Image parts need the `vision` build feature:
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "What is in this picture?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+  ]
+}
+```
+
+- `url` must be a base64 `data:` URI. spindll never fetches `http(s)` URLs.
+- Allowed media types: `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/bmp`.
+- Each image can be up to 32 MiB once decoded.
+- The model must be a vision model: a GGUF loaded with its multimodal projector (mmproj), or an MLX VLM.
+- A bad image (not a base64 `data:` URI, too large, or another media type) fails the request with a 500, or with an error event when streaming.
+- Without the `vision` feature, any `image_url` part gets a 400.
+
 ### Tool / function calling
 
-Pass `tools` to enable function calling. Tool definitions are injected into the system prompt (Spindll uses prompt injection, not a model-native grammar — see the note below) and the model's output is parsed back into tool calls, recognizing the common wrapper formats (Hermes `<tool_call>`, Llama-3.1 `<|python_tag|>`, Mistral `[TOOL_CALLS]`) as well as bare JSON.
+Pass `tools` to enable function calling. The model's chat template renders the tools when it supports them; injecting them into the system prompt is the fallback (see the notes below). The model's output is parsed back into tool calls, recognizing the common wrapper formats (Hermes `<tool_call>`, Llama-3.1 `<|python_tag|>`, Mistral `[TOOL_CALLS]`) as well as bare JSON.
 
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions \
@@ -152,15 +234,16 @@ Send tool results back as a `tool` role message:
   "messages": [
     {"role": "user", "content": "What is the weather in Tokyo?"},
     {"role": "assistant", "content": null, "tool_calls": [{"id": "call_abc123", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Tokyo\"}"}}]},
-    {"role": "tool", "tool_call_id": "call_abc123", "content": "{\"temp\": 22, \"condition\": \"sunny\"}"},
+    {"role": "tool", "tool_call_id": "call_abc123", "content": "{\"temp\": 22, \"condition\": \"sunny\"}"}
   ]
 }
 ```
 
 **Notes:**
 - Tool calling works best with models fine-tuned for it (Llama 3.1+, Qwen 2.5+, Mistral v0.3+).
-- `tool_choice` is honored: `"none"` disables tools entirely (no injection, no parsing); `"auto"` (the default when `tools` is present) lets the model decide; `"required"` and `{"type": "function", "function": {"name": …}}` instruct the model to call a tool. Without a grammar these are prompt-level guidance, not a hard constraint.
-- Emission is **prompt-injection only** — llama.cpp's OpenAI-compatible chat-template + GBNF-grammar helper was removed in llama-cpp-2 0.1.150, so there is no model-native grammar constraint today.
+- Tool rendering: on GGUF models, a chat template that references `tools` renders them in the model's trained format; otherwise the tool list is injected into the system prompt. MLX models always pass the tools to their template, with no injection fallback. Requests with images always use injection.
+- `tool_choice` is honored: `"none"` disables tools entirely (the model never sees them, and nothing is parsed); `"auto"` (the default when `tools` is present) lets the model decide; `"required"` and `{"type": "function", "function": {"name": …}}` ask for a call. That instruction is part of the injected preamble only; a template that renders the tools itself receives the tool list without it. Neither path forces a call.
+- With the `grammar` build feature, GGUF models also get a lazy GBNF grammar when `tool_choice` is `"required"` or names a function. It starts once the model opens a tool call (`<tool_call>`, `[TOOL_CALLS]` or `<|python_tag|>`) and then holds the output to a valid call: a listed tool name and an `arguments` object (matched against the tool's schema when one function is named). Text before the opener is not constrained. MLX models, requests with images, and servers running with `--batch-slots` get no grammar.
 - Streaming with tools: output is buffered to parse the calls, then emitted as OpenAI-style **incremental** `tool_calls` deltas (per-call `index`, then `id`/`name`, then `arguments`).
 
 ### Reasoning models (`reasoning_content`)
@@ -193,13 +276,13 @@ Thinking models (Qwen3 / Qwen3.5, DeepSeek-R1, …) emit a reasoning pass delimi
 
 Both delimiter conventions are handled: models that emit `<think>` themselves, and chat templates that force the block open (the generation prompt ends with `<think>`, so the stream starts mid-reasoning — detected once per model at load). A single leading think block is recognized; delimiters appearing after visible content stream through as ordinary text.
 
-**Truncation is detectable.** `finish_reason` is `"length"` when generation exhausted `max_tokens` (previously always `"stop"`). If the reasoning consumed the whole budget, `content` is empty (or absent from deltas), the partial reasoning is still returned in `reasoning_content`, and `usage.completion_tokens_details.reasoning_tokens` shows where the budget went. `reasoning_tokens` is a stream-piece approximation of the token count.
+**Truncation is detectable.** `finish_reason` is `"length"` when generation exhausted `max_tokens` (previously always `"stop"`). If the reasoning consumed the whole budget, `content` is empty (or absent from deltas), the partial reasoning is still returned in `reasoning_content`, and `usage.completion_tokens_details.reasoning_tokens` shows where the budget went (in a stream, only when `stream_options.include_usage` is set). `reasoning_tokens` is a stream-piece approximation of the token count.
 
 ## POST /v1/completions
 
 Raw text completion (no chat template applied). Use this for code completion, text continuation, and other non-chat tasks.
 
-### Streaming (default)
+### Streaming
 
 ```bash
 curl -N -X POST http://localhost:8080/v1/completions \
@@ -219,7 +302,7 @@ data: {"object":"text_completion","model":"llama3.1:8b","choices":[{"index":0,"t
 data: [DONE]
 ```
 
-### Non-streaming
+### Non-streaming (default)
 
 ```bash
 curl -X POST http://localhost:8080/v1/completions \
@@ -256,11 +339,53 @@ curl -X POST http://localhost:8080/v1/completions \
 |-------|------|----------|---------|
 | `model` | string | yes | |
 | `prompt` | string | yes | |
-| `stream` | boolean | no | true |
+| `stream` | boolean | no | false |
 | `max_tokens` | integer | no | 512 |
 | `temperature` | float | no | 0.8 |
 | `top_p` | float | no | 0.95 |
 | `seed` | integer | no | 42 |
+
+Other fields are ignored, including `stop` and `stream_options`: there are no stop sequences, and a stream carries no `usage`. `finish_reason` is always `"stop"` here, even when `max_tokens` was reached.
+
+## POST /v1/embeddings
+
+```bash
+curl -X POST http://localhost:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "llama3.1:8b",
+    "input": ["first text", "second text"]
+  }'
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"object": "embedding", "index": 0, "embedding": [0.0123, -0.0456, 0.0789]},
+    {"object": "embedding", "index": 1, "embedding": [0.0234, -0.0567, 0.0891]}
+  ],
+  "model": "llama3.1:8b",
+  "usage": {"prompt_tokens": 6, "total_tokens": 6}
+}
+```
+
+(Vectors shortened.)
+
+**Request body:**
+
+| Field | Type | Required | Default |
+|-------|------|----------|---------|
+| `model` | string | yes | |
+| `input` | string or array of strings | yes | |
+| `encoding_format` | string | no | `"float"` |
+
+- `input` is a string or an array of up to 2048 strings. Each one must be non-empty and at most 32,768 bytes. Token-id arrays are rejected.
+- `encoding_format` is `"float"` or `"base64"` (the little-endian float32 bytes, base64-encoded). Any other value is rejected.
+- `dimensions` is not supported: a request that sets it is rejected.
+- Each rejection above is a 400. Most failures after that return 500, an unknown model name included.
+- Each input is embedded on its own, and `usage.prompt_tokens` sums their token counts.
+- Vectors are L2-normalized. GGUF models run a forward pass and use the model's pooling, or the last token's embedding when it has none; input past the context size is cut off. MLX models return the mean of the input token embeddings with no forward pass, so their vectors are only a rough approximation.
 
 ## POST /v1/responses
 
@@ -302,9 +427,17 @@ curl -X POST http://localhost:8080/v1/responses   -H "Content-Type: application/
       "content": [{"type": "output_text", "text": "Hi! How can I help?", "annotations": []}]
     }
   ],
-  "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+  "usage": {
+    "input_tokens": 12,
+    "input_tokens_details": {"cached_tokens": 0},
+    "output_tokens": 8,
+    "output_tokens_details": {"reasoning_tokens": 0},
+    "total_tokens": 20
+  }
 }
 ```
+
+`cached_tokens` and `reasoning_tokens` are always 0. This endpoint does not split out think blocks: a `<think>` block the model writes stays in the output text.
 
 ### Streaming
 
@@ -324,6 +457,8 @@ event: response.completed
 
 The terminal event is `response.completed`, or `response.incomplete` when `max_output_tokens` was hit, or `response.failed` (with `response.error.code` / `message`) on error.
 
+With tools in the request, the output is buffered and replayed through the same events once generation ends, so the text arrives as a single delta.
+
 ### Scope
 
 | Accepted | Notes |
@@ -337,9 +472,11 @@ The terminal event is `response.completed`, or `response.incomplete` when `max_o
 
 Function calls come back as `function_call` output items (arguments as one fragment via `response.function_call_arguments.delta`); send results back as `function_call_output` items keyed by `call_id`.
 
-**Rejected with a 400:** `previous_response_id` (spindll is stateless — Codex's `store: false` path never sends it) and `input_image` parts (not mapped yet).
+**Rejected with a 400:** `previous_response_id` (spindll is stateless; Codex's `store: false` path never sends it), `input_image` parts (not mapped yet), and a request with neither `input` nor `instructions`.
 
 **Error format:**
+
+`/v1/models`, `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings` return errors in this shape. `type` is `"server_error"` whether the status is 400 or 500:
 
 ```json
 {
@@ -349,3 +486,9 @@ Function calls come back as `function_call` output items (arguments as one fragm
   }
 }
 ```
+
+The 404 from `GET /v1/models/{id}` uses `"invalid_request_error"`. `/v1/responses` uses the same shape with `"invalid_request_error"` for a 400 and `"api_error"` for a 500.
+
+When a chat or text completion stream fails, including a model that fails to load, the server sends one `data: {"error": {...}}` event in this shape and closes the stream without `[DONE]`. The HTTP status is still 200. A failing `/v1/responses` stream ends with `response.failed` instead.
+
+A request body that doesn't parse (for example, one without `model`) is rejected before these handlers run, with a plain-text 400, 415 or 422.

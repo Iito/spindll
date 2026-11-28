@@ -42,22 +42,24 @@ entry.
 
 ## Review fanout
 
-`scripts/review-fanout.sh <base>` runs the lanes defined in `REVIEW.md`, which
-is also the prompt — there is no second copy in the script. Reviewers get the
-diff plus the punchlist item the change claims to implement.
+`scripts/review-fanout.sh <base>` runs the review lanes, which the script itself
+sets: R1 Claude Opus and R2 Codex, plus R3 Codex with `RELEASE=1`. `REVIEW.md`
+is the prompt, and there is no second copy of it in the script. Reviewers get
+the diff plus the punchlist item the change claims to implement.
 
-Output lands in `.refs/review/`: one file per lane, plus
-`COLLATED-<sha>.md`. A finding is dropped only with a one-line
+Output lands in `.refs/review/`: one file per lane (`r<n>-<model>-<sha>.md`),
+plus `COLLATED-<sha>.md`. A finding is dropped only with a one-line
 `# silenced: <why>` beside it in the collated file.
 
 `.refs/` is a local sink and is gitignored. Never commit logs.
 
 ## Ratchet
 
-`scripts/ratchet.sh` is the fast green gate: `cargo check`, `cargo clippy -D
-warnings`, `cargo test --lib`, and the hook tests. Target ≤60s on Apple
-Silicon, ≤90s on the Linux host. **If it grows, trim the test filter — never
-raise the cap.** A slow gate is a gate people skip.
+`scripts/ratchet.sh` is the fast green gate: `cargo check`, `cargo clippy
+--all-targets --locked -- -D warnings`, `cargo test --lib --bins`, the hook
+tests and `scripts/harness-lint.py`. Target ≤60s on Apple Silicon, ≤90s on the
+Linux host; it warns past `RATCHET_CAP`, 90s by default. **If it grows, trim the
+test filter — never raise the cap.** A slow gate is a gate people skip.
 
 Clippy went strict on 2026-08-29. It had been warn-only against a
 "13 pre-existing lints" baseline that was cleaned up without anyone updating the
@@ -65,11 +67,16 @@ script, so every `ratchet=green` before that date meant "clippy unknown".
 
 ## Autoloop and control bands
 
-`scripts/autoloop.sh <metric> <param-grid.json>` sweeps a parameter grid,
-keeps winners, logs every trial to `.refs/autoloop/log-<date>.jsonl`.
+`scripts/autoloop.sh <metric> <grid.jsonl>` sweeps a parameter grid (JSONL, one
+trial per line), keeps winners, logs every trial to
+`.refs/autoloop/log-<date>.jsonl`.
 
 Metrics: `prompt_eval_tps`, `decode_tps`, `peak_rss_mb`, `p50_ms`, `p95_ms`.
 Keep-threshold defaults to +2% over the baseline median of 3 runs.
+
+**Neither script records a metric today (#124).** `spindll bench --json` emits
+`ttft_ms`, `tok_per_sec`, `total_ms` and `mem_peak_mb`, none of the names above,
+and `autoloop.sh` builds without the `bench` feature the subcommand needs.
 
 `bands.yaml` defines the control bands for the same metrics and
 `scripts/bands-check.py` evaluates a metrics log against them. Tiers:

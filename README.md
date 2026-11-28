@@ -20,11 +20,11 @@ spindll import --from-ollama
 spindll serve
 ```
 
-Models are loaded automatically on first request, or explicitly via the `Load` RPC / `POST /load` endpoint.
+Models are loaded automatically on first request, or explicitly via the `Load` RPC / `POST /load` endpoint. The exception is the gRPC `Generate` RPC, which needs the model loaded first.
 
 ## Features
 
-- **Pull from Ollama or HuggingFace** -- auto-detects source from model name format; on Apple Silicon, resolves to MLX-format models when available, falls back to GGUF
+- **Pull from Ollama or HuggingFace** -- auto-detects source from model name format; on Apple Silicon builds with the `mlx` feature, resolves to MLX-format models when available, falls back to GGUF
 - **Pluggable backends** -- `InferenceBackend` trait dispatches to `llama.cpp` for GGUF and `mlx-swift-lm` for MLX, with an extension point for new engines
 - **Smart quant default** -- `pull` without `--quant` picks q4_k_m by priority list (q4_k_m > q5_k_m > q4_0 > … > fp16) instead of grabbing the first GGUF in the repo
 - **Streaming inference** -- token-by-token output over gRPC, HTTP/SSE, or OpenAI-compatible API
@@ -33,21 +33,21 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded
 - **Continuous batching** -- concurrent requests to the same model share a single context via sequence IDs
 - **KV cache** -- disk-backed prefix caching with optional ChaCha20-Poly1305 encryption at rest
-- **Chat templates** -- reads the template from GGUF metadata, falls back to ChatML, and honors a `<model>.jinja` sidecar override (raw Jinja or a built-in name like `gemma`) for models shipping a broken or missing template
+- **Chat templates** -- reads the template from GGUF metadata, falls back to ChatML, and honors a sidecar override named after the model file plus `.jinja` (e.g. `model.gguf.jinja`; raw Jinja or a built-in name like `gemma`) for models shipping a broken or missing template
 - **GGUF metadata** -- extracts model name, description, and architecture from file headers
 - **Memory-aware** -- configurable budget; budget-aware n_ctx auto-resolution at load time prevents silent OOMs
-- **GPU acceleration** -- Metal (macOS) auto-detected, CUDA / Vulkan (Linux) supported
+- **GPU acceleration** -- Metal (macOS) auto-detected, CUDA / Vulkan (Linux, Windows) supported; the Linux and Windows release binaries are Vulkan builds, and CUDA needs a source build
 - **Embeddable** -- use as a Rust crate in your own project, no subprocess needed
 
 ## CLI
 
 ```
-spindll search <query> [--limit N]     # search HuggingFace + Ollama, ranked by hardware
+spindll search <query> [flags]        # search HuggingFace + Ollama, ranked by hardware
 spindll pull <model> [flags]          # pull from Ollama registry or HuggingFace
 spindll list                          # show local models with metadata (alias: ls)
 spindll rm <model> [flags]            # delete a local model, alias: remove (prompts for external sources)
 spindll run <model> "prompt" [flags]   # one-shot inference (no server)
-spindll bench <model> [other]         # benchmark one or two models (debug builds only)
+spindll bench <model> [other]         # benchmark one or two models (needs --features bench)
 spindll serve [model] [options]       # start gRPC + HTTP server, optionally preloading a model
 spindll load <model> [--port N]       # load a model into a running server
 spindll unload <model> [--port N]     # drop a model from memory (stays on disk)
@@ -55,13 +55,24 @@ spindll import [OPTIONS]              # import models (from Ollama, HuggingFace 
 spindll status                        # query a running server
 ```
 
-Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFace repos (`TheBloke/Llama-3-8B-GGUF`, `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit`).
+Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFace repos (`Qwen/Qwen2.5-3B-Instruct-GGUF`, `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit`).
+
+### Search options
+
+```
+--limit <N>                Maximum results to show [default: 20]
+--format <FMT>             Show only gguf or mlx models
+--sort <ORDER>             downloads, size or name [default: hardware-aware ranking]
+```
 
 ### Pull options
 
 ```
---quant <STR>              Pick a specific quant (e.g. q4_k_m, q5_k_m, fp16). Without
-                           this flag, the picker prefers q4_k_m by default.
+--quant <STR>              Pick a specific quant: a HuggingFace GGUF quant (e.g. q4_k_m,
+                           q5_k_m, fp16; without this flag the picker prefers q4_k_m)
+                           or an MLX quant (e.g. 4bit, the default). Ollama registry
+                           pulls ignore it, so put the quant in the tag instead
+                           (e.g. llama3.1:8b-instruct-q5_K_M).
 --gguf                     Force GGUF, skip MLX resolution on Apple Silicon
 --mlx                      Force MLX, error if no MLX equivalent is found
 ```
@@ -86,10 +97,17 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 ### Run options
 
 ```
+--system <STR>             System prompt, not sent with --image
+                           [default: "You are a helpful assistant."]
+--max-tokens <N>           Max tokens to generate [default: 512]
 --ctx-size <N>             Context window size [default: 2048]
 --budget <SIZE>            Memory budget (e.g. "8G", omit=live RAM, "0"=total RAM)
 --kv-cache [<SIZE>]        Enable KV cache for prompt prefixes [default: 2G when enabled]
 --kv-scheme <SCHEME>       Compress MLX models' KV cache, e.g. turbo8v3 [default: f16]
+--image <PATH>             Image to send with the prompt, for vision models
+                           (--features vision)
+--mmproj <PATH>            Multimodal projector GGUF, auto-detected if omitted
+                           (--features vision)
 ```
 
 ### Serve options
@@ -103,14 +121,21 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            (free + inactive + purgeable + speculative on macOS;
                            sysinfo's available_memory elsewhere). Pass "0" to use
                            total RAM (trust unified-memory paging).
---kv-cache [<SIZE>]        Enable KV cache for prompt prefixes [default: 2G]
+--kv-cache <SIZE>          Disk KV cache size for prompt prefixes, on by default [default: 2G]
+--no-kv-cache              Turn off the KV cache (disk and in-memory tiers)
+--kv-ram-cache <SIZE>      In-memory KV cache [default: 512M]
+--no-kv-ram-cache          Turn off the in-memory KV cache
 --kv-scheme <SCHEME>       Compress MLX models' KV cache [default: f16]. TurboQuant:
                            turbo8v3 (8-bit keys, 3-bit values; upstream's default
                            pick), turbo0v4 (f16 keys, 4-bit values; safest),
                            turbo4/turbo3/turbo2 (most compression). Also affine4/8.
                            Saves memory but slows decoding; GGUF models unaffected.
+                           Gemma 2, GPT-OSS, Bitnet, Apertus and Baichuan-M1 keep
+                           the f16 cache. Builds without the MLX backend reject any
+                           scheme but f16.
 --batch-slots <N>          Concurrent sequence slots per model [default: 0 = disabled]
---ram-cache [<SIZE>]       Keep recently-evicted models warm in RAM [default: 4G; no-op on macOS]
+--ram-cache[=<SIZE>]       Keep recently-evicted models warm in RAM [default: 4G; no-op on
+                           macOS]. Pass a size with =, e.g. --ram-cache=8G
 ```
 
 While `serve` is running it writes a JSON lockfile (`pid`, `grpc_port`, `http_port`) to the system temp dir. `spindll status` reads this file to auto-detect the port, so `--port` is optional when a local server is running. Stale lockfiles are cleaned automatically when the referenced PID is no longer alive.
@@ -140,13 +165,12 @@ use spindll::engine::{ModelManager, GenerateParams};
 use spindll::model_store::ModelStore;
 
 let store = ModelStore::new(None);
-let path = store.resolve_model_path("llama3.1:8b")?;
-let digest = store.resolve_model_digest("llama3.1:8b").unwrap_or_default();
+let m = store.resolve("llama3.1:8b")?; // canonical key, path and digest
 
 let manager = ModelManager::new(2048, None, 0)?;
-manager.load_model_with_digest("llama3.1:8b", &path, None, digest)?;
+manager.load_model_with_digest(&m.key, &m.path, None, m.digest.clone())?;
 
-manager.generate("llama3.1:8b", "Hello!", &GenerateParams::default(), None, |token| {
+manager.generate(&m.key, "Hello!", &GenerateParams::default(), None, |token| {
     print!("{token}");
     true
 })?;
@@ -194,6 +218,9 @@ Models are stored in `~/.spindll/models/<repo>/<file>`. A JSON registry at `~/.s
 | `cuda` | CUDA GPU support in llama.cpp |
 | `metal` | Metal GPU support in llama.cpp |
 | `vulkan` | Vulkan GPU support in llama.cpp |
+| `bench` | `spindll bench` subcommand for in-process benchmarks (implies `cli`) |
+| `vision` | Image input for vision models: GGUF through llama.cpp's mtmd, and MLX VLMs |
+| `grammar` | GBNF grammar that forces a valid tool call on GGUF models when `tool_choice` requires one |
 
 The gRPC server and core engine are always compiled -- no feature flag needed for library consumers or for embedding spindll in another binary.
 
@@ -203,7 +230,8 @@ The gRPC server and core engine are always compiled -- no feature flag needed fo
 
 - [Rust toolchain](https://rustup.rs/) (stable, edition 2024)
 - CMake (for llama.cpp compilation)
-- Swift toolchain ≥ 5.9 and Xcode command-line tools (only when building with `--features mlx` on Apple Silicon)
+- protoc, the Protocol Buffers compiler (for the gRPC code; `brew install protobuf` on macOS)
+- Only for `--features mlx` on Apple Silicon: Xcode 26.4+ (Swift 6.3, macOS 26 SDK), or Xcode 26 plus a swift.org Swift 6.3+ toolchain (found automatically, or set `TOOLCHAINS`), and the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`)
 
 ### Linux build (bare Ubuntu 24.04 or equivalent)
 
@@ -217,19 +245,27 @@ sudo apt install -y \
   clang libclang-dev
 ```
 
-GitHub Actions runners come with these pre-installed, so CI succeeds without explicit setup. Bare Ubuntu requires the full list.
+For `--features vulkan`, also install:
+
+```bash
+sudo apt install -y \
+  ninja-build libvulkan-dev \
+  glslc glslang-tools spirv-tools spirv-headers
+```
+
+CI installs cmake and protobuf-compiler itself, plus extra packages for its vision and Vulkan jobs; the GitHub Actions runner images ship the rest. Bare Ubuntu requires the full list.
 
 ### End-user runtime
 
-The release binary links dynamically against system libraries. On Linux (glibc), users need:
+The release binary links dynamically against system libraries. The Linux release is a Vulkan build, so on Linux (glibc) users need the Vulkan loader too:
 
 ```bash
-sudo apt install -y libssl3 libgomp1
+sudo apt install -y libssl3 libgomp1 libvulkan1
 ```
 
 (These are pre-installed on Ubuntu/Debian/Fedora desktop; minimal server images require the install.)
 
-macOS release binaries are self-contained; no runtime dependencies.
+The macOS release binary is for Apple Silicon on macOS 15 or later and needs no extra packages. On first start it writes `mlx.metallib` (MLX's GPU kernels) next to itself. If it can't, for example because that directory isn't writable, the MLX backend is disabled and only GGUF models run.
 
 ## License
 

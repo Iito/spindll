@@ -24,9 +24,9 @@ You are running the **`/implement`** loop on spindll. The operating manual is
    without a >7-day age check.
 
 5. **Ratchet, expecting green.** `bash scripts/ratchet.sh`. Block until green.
-   Clippy is strict (`-D warnings`) and the hook tests run here too. If the
-   ratchet exceeds 60s on Apple Silicon or 90s on the Linux host, trim the
-   `--lib` filter — never raise the cap.
+   Clippy is strict (`--all-targets --locked -- -D warnings`), and the hook
+   tests and the harness lint run here too. If the ratchet exceeds 60s on Apple
+   Silicon or 90s on the Linux host, trim the test filter — never raise the cap.
 
 6. **MLX flag.** If you touched `mlx_bridge/`, `src/backend/mlx*.rs`, or any
    `feature = "mlx"` path, the worklog entry gets `tag: mlx-validate-required`.
@@ -70,6 +70,7 @@ The `guard-git.py` hook enforces the publish, `--no-verify`, amend, force-push
 and local-file rules — it will deny the call and tell you why. Beyond those:
 
 - One punchlist item per run. Do not chain.
-- Stay on a feature branch. If you are on `main` or `next`, branch first. Base a
-  quickfix on `main` and feature work on `next`; if the right base is ambiguous,
-  ask "main or next?" before branching.
+- Stay on a feature branch. If you are on `main` or `next`, branch first, off
+  `next`: punchlist work goes through a PR into `next`, fixes included, and
+  nothing is pushed to `main`. Only release work branches off `main`
+  (`.claude/skills/release-flow/SKILL.md`).

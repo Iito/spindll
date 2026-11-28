@@ -27,10 +27,11 @@ Messages (`/v1/messages`), and a stateless subset of OpenAI Responses
 cargo build --features cli,http                      # dev
 cargo build --release --features cli,http,mlx        # Apple Silicon
 cargo build --release --features cli,http,cuda       # Linux + CUDA
-bash scripts/ratchet.sh                              # the green gate, <60s
+bash scripts/ratchet.sh                              # the green gate, warns past 90s
 ```
 
-Feature flags: `cli`, `http`, `cuda`, `metal`, `vulkan`, `mlx`, `vision`, `rpc`.
+Feature flags: `cli`, `http`, `cuda`, `metal`, `vulkan`, `mlx`, `bench`, `vision`,
+`grammar`.
 MLX is Apple-Silicon only — gate it
 `#[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "mlx"))]`.
 
@@ -41,8 +42,8 @@ Add `#[cfg(test)]` blocks alongside any module you change.
 These are enforced by `.claude/hooks/guard-git.py`, not by your memory. The hook
 denies the call and tells you why; `scripts/hook-tests.sh` proves it still works.
 
-- **Never push, open a PR, or cut a release without the user's approval, each
-  time.** Approval is a lockfile the user touches by hand
+- **Never push, open or merge a PR, or cut a release without the user's
+  approval, each time.** Approval is a lockfile the user touches by hand
   (`~/.local/state/spindll-harness/push.allowed`); one touch authorises one
   publish and the hook consumes it.
 - **Never `--no-verify`.** The pre-commit hook enforces this repo's commit
@@ -54,13 +55,20 @@ denies the call and tells you why; `scripts/hook-tests.sh` proves it still works
 
 ## Branch flow
 
-- **Quickfix or hotfix → branch off `main`, PR to `main`.** It reaches `next`
-  later via the user's main→next carry merge. Do not open a second PR for it.
-- **Feature work → branch off `next`, PR to `next`.** `next` merges to `main`
-  for releases.
-- **Release docs follow the release**: changelog and version commits for a tag
-  cut from `main` are main-line work, done in a detached sibling worktree.
-- **If the right base is ambiguous, ask "main or next?"** before branching.
+- **Features and everyday fixes → branch off `next`, PR to `next`.** Wait for
+  CI, then merge. They reach `main` through the next→main PR.
+- **Release work → branch off `main`, PR to `main`.** That's the version bump,
+  the changelog, and fixes a tag needs: an RC whose build broke, the bug a
+  patch release ships for. The tag goes on `main` once it merges
+  (`.claude/skills/release-flow/SKILL.md`).
+- **Never push to `main`.** It moves only when one of those PRs merges.
+- **Carry every release PR into `next`.** The repo allows only squash and
+  rebase merges, so `main` keeps commits `next` doesn't have. The user resets
+  `next` to `main` if nothing else is on `next`; otherwise open a carry PR into
+  `next` with the same commits cherry-picked. Before opening a next→main PR,
+  check that every release PR has been carried (release-flow §6).
+- **After a next→main merge the user resets `next` to `main`**, since that
+  merge leaves `main` with copies of `next`'s commits.
 
 ## The loop (`/implement`)
 
