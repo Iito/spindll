@@ -196,6 +196,10 @@ impl Model {
         };
         let emb_bits = field(7);
         ensure!(info.buckets > 0 && info.dim > 0 && info.ctx_len > 0, "ranker header has an empty dimension");
+        ensure!(
+            info.expert_hidden > 0 && (info.hidden > 0 || !info.has_shared),
+            "ranker header has a head with no hidden units"
+        );
 
         let d = info.dim;
         let mut layout = Layout { at: 4 + fields * 4 };
@@ -1125,6 +1129,73 @@ mod tests {
         f
     }
 
+    /// Header fields of a test file.
+    #[derive(Clone, Copy)]
+    struct Shape {
+        buckets: u32,
+        dim: u32,
+        layers: u32,
+        hidden: u32,
+        experts: u32,
+        ctx: u32,
+        bits: u32,
+        shared: bool,
+        expert_hidden: u32,
+        n_feat: u32,
+        n_lang: u32,
+    }
+
+    /// One layer, two experts and a shared head, every size small.
+    const SMALL: Shape = Shape {
+        buckets: 4,
+        dim: 4,
+        layers: 1,
+        hidden: 2,
+        experts: 2,
+        ctx: 2,
+        bits: 8,
+        shared: true,
+        expert_hidden: 2,
+        n_feat: 1,
+        n_lang: 2,
+    };
+
+    /// A TKR4 file of `shape` with every weight zero, sized the way
+    /// `Model::load` reads it.
+    fn zeros(s: Shape) -> FileBuilder {
+        let header = [
+            s.buckets,
+            s.dim,
+            s.layers,
+            s.hidden,
+            s.experts,
+            s.ctx,
+            8,
+            s.bits,
+            u32::from(s.shared),
+            s.expert_hidden,
+            s.n_feat,
+            s.n_lang,
+        ];
+        let mut f = FileBuilder::new(b"TKR4", &header);
+        let [buckets, d, layers, hidden, experts, ctx, eh, n_feat, n_lang] =
+            [s.buckets, s.dim, s.layers, s.hidden, s.experts, s.ctx, s.expert_hidden, s.n_feat, s.n_lang]
+                .map(|n| n as usize);
+        f.zeros(buckets);
+        let values = buckets * d;
+        f.bytes.resize(f.bytes.len() + if s.bits == 8 { values } else { values / 4 * 3 }, 0);
+        f.zeros(ctx * d + d * n_lang + d);
+        f.zeros(layers * (8 * d * d + 11 * d));
+        f.zeros(2 * d + d * d + d);
+        let (inputs, heads) = (3 * d + n_feat, experts.max(1));
+        f.zeros(heads * (inputs * eh + 2 * eh + 1));
+        f.zeros(experts * (d + 1));
+        if s.shared {
+            f.zeros(inputs * hidden + 2 * hidden + 1);
+        }
+        f
+    }
+
     /// What `tiny` scores for a word, worked out with plain arithmetic.
     fn expected_tiny(h: [f32; 2], v: [f32; 2], feature: f32) -> f32 {
         let c = [v[0] + 0.5, v[1] - 0.5];
@@ -1240,6 +1311,17 @@ mod tests {
             assert!(Ranker::load(f.write().path()).is_err(), "header field {field}");
             std::mem::swap(&mut f.bytes, &mut bytes);
         }
+    }
+
+    #[test]
+    fn a_head_with_no_hidden_units_is_an_error() {
+        Ranker::load(zeros(SMALL).write().path()).unwrap();
+        for shape in [Shape { expert_hidden: 0, ..SMALL }, Shape { hidden: 0, ..SMALL }] {
+            let error = Ranker::load(zeros(shape).write().path()).err().unwrap();
+            assert!(format!("{error:#}").contains("no hidden units"), "{error:#}");
+        }
+        // Without a shared head, its size doesn't matter.
+        Ranker::load(zeros(Shape { hidden: 0, shared: false, ..SMALL }).write().path()).unwrap();
     }
 
     #[test]
