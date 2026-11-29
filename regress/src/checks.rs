@@ -517,6 +517,37 @@ impl Suite {
                 Some(h) => Found::fail(format!("bound {h}, which isn't loopback")),
             })
         });
+        // Any web page open in a browser here could call a server that
+        // allows every origin, and a site pointing its own name at 127.0.0.1
+        // (DNS rebinding) gets around origins altogether. 0.10.0-rc.4 and
+        // older allowed both.
+        self.check("server.cors", "only pages and host names on this machine are answered", |s| {
+            let url = format!("{base}/health");
+            let status = |headers: &[(&str, &str)]| -> Result<(u16, Option<String>)> {
+                let mut req = s.client.get(&url);
+                for (name, value) in headers {
+                    req = req.header(*name, *value);
+                }
+                let resp = req.send()?;
+                let allowed = resp
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Ok((resp.status().as_u16(), allowed))
+            };
+            let (foreign, _) = status(&[("origin", "https://evil.example")])?;
+            let (local, allowed) = status(&[("origin", "http://localhost:3000")])?;
+            let (rebound, _) = status(&[("host", &format!("evil.example:{http_port}"))])?;
+            Ok(match (foreign, local, allowed.as_deref(), rebound) {
+                (403, 200, Some("http://localhost:3000"), 403) => {
+                    Found::pass("another site's page: 403; a local page: 200 with CORS; a foreign Host: 403")
+                }
+                (f, l, a, r) => Found::fail(format!(
+                    "another site's page: {f} (want 403); a local page: {l}, CORS {a:?} (want 200, its origin); a foreign Host: {r} (want 403)"
+                )),
+            })
+        });
         self.check("server.models", "/v1/models lists the model once", |s| {
             let (status, reply) = http::get_json(&s.client, &format!("{base}/v1/models"))?;
             let ids: Vec<&str> = reply["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
