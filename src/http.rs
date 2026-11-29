@@ -17,7 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::engine::{GenerateParams, ModelManager};
 #[cfg(feature = "vision")]
@@ -33,10 +33,142 @@ pub(crate) struct AppState {
     pub(crate) store: Arc<ModelStore>,
 }
 
-/// Build the HTTP API router without binding to a port.
-/// Useful for embedding into a larger application server.
+/// Who may reach the HTTP API: which browser origins, and which `Host` names.
+///
+/// The API has no authentication. Binding loopback keeps other machines out,
+/// but a page open in a browser on the same machine can still call it. The
+/// origin check decides whether a page from another site may call the API at
+/// all, and the `Host` check stops DNS rebinding: a site pointing its own
+/// domain at 127.0.0.1, which makes its requests same-origin, so no origin
+/// check ever applies.
+#[derive(Clone, Debug, Default)]
+pub struct WebAccess {
+    /// Origins allowed on top of local ones (any scheme on `localhost`,
+    /// `*.localhost`, a 127.x address or `[::1]`), written as the browser sends
+    /// them, such as `https://ui.example.com:3000`. `*` allows every origin.
+    pub origins: Vec<String>,
+    /// `Host` names answered on top of local ones, such as the name a reverse
+    /// proxy forwards. Ports are ignored.
+    pub hosts: Vec<String>,
+    /// Answer requests for any `Host`: for a server that other machines reach
+    /// by address or name.
+    pub any_host: bool,
+}
+
+impl WebAccess {
+    /// The default for a server bound to `addr`: local origins only, and any
+    /// `Host` once the server is open to other machines.
+    pub fn for_addr(addr: SocketAddr) -> WebAccess {
+        WebAccess { any_host: !addr.ip().is_loopback(), ..WebAccess::default() }
+    }
+
+    fn allows_origin(&self, origin: &str) -> bool {
+        is_local_origin(origin)
+            || self.origins.iter().any(|o| o == "*" || o.trim_end_matches('/').eq_ignore_ascii_case(origin))
+    }
+
+    fn allows_host(&self, host: &str) -> bool {
+        let name = strip_port(host);
+        self.any_host || is_local_name(name) || self.hosts.iter().any(|h| strip_port(h).eq_ignore_ascii_case(name))
+    }
+}
+
+/// The name in `host[:port]` or `[v6]:port`, without brackets or port.
+fn strip_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    if host.matches(':').count() > 1 {
+        return host; // a bare IPv6 address, no port
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+/// Whether a host name is this machine: `localhost` and its subdomains, which
+/// browsers always resolve to loopback, and loopback addresses.
+fn is_local_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost"
+        || name.ends_with(".localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether an `Origin` header names a page served from this machine. Any
+/// scheme counts, so a desktop app's webview (`tauri://localhost`) does too;
+/// `null`, which a sandboxed page from any site can send, does not.
+fn is_local_origin(origin: &str) -> bool {
+    origin
+        .split_once("://")
+        .is_some_and(|(_, rest)| is_local_name(strip_port(rest.trim_end_matches('/'))))
+}
+
+/// Refuse what `WebAccess` doesn't allow, before any handler runs. CORS alone
+/// only keeps a browser from reading the reply: a "simple" cross-site request
+/// would still reach the handler.
+async fn guard(
+    State(access): State<Arc<WebAccess>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let forbidden = |message: String| {
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": {"message": message, "type": "forbidden"}})),
+        )
+            .into_response()
+    };
+    if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
+        match origin.to_str() {
+            Ok(o) if access.allows_origin(o) => {}
+            Ok(o) => {
+                return forbidden(format!(
+                    "requests from {o} are refused; start the server with --cors-origin {o} to allow them"
+                ));
+            }
+            Err(_) => return forbidden("the Origin header isn't valid text".into()),
+        }
+    }
+    // HTTP/1.1 sends Host. HTTP/2 puts it in the URI instead.
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .map(|h| h.to_str().unwrap_or("").to_string())
+        .or_else(|| req.uri().authority().map(|a| a.to_string()));
+    if let Some(host) = host
+        && !access.allows_host(&host)
+    {
+        return forbidden(format!(
+            "requests for host {host:?} are refused: this server answers local names only (--allow-host adds one)"
+        ));
+    }
+    next.run(req).await
+}
+
+fn cors_layer(access: &WebAccess) -> CorsLayer {
+    let access = access.clone();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            origin.to_str().is_ok_and(|o| access.allows_origin(o))
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers(Any)
+}
+
+/// Build the HTTP API router without binding to a port, for embedding into a
+/// larger application server. It answers local pages and local names only:
+/// see [`router_with`] for a server other machines reach.
 pub fn router(manager: Arc<ModelManager>, store: Arc<ModelStore>) -> Router {
+    router_with(manager, store, WebAccess::default())
+}
+
+/// [`router`], with `access` deciding which origins and `Host` names it answers.
+pub fn router_with(manager: Arc<ModelManager>, store: Arc<ModelStore>, access: WebAccess) -> Router {
     let state = AppState { manager, store };
+    let cors = cors_layer(&access);
 
     Router::new()
         .route("/health", get(health))
@@ -56,7 +188,9 @@ pub fn router(manager: Arc<ModelManager>, store: Arc<ModelStore>) -> Router {
         // Anthropic Messages API + OpenAI Responses API (agent clients)
         .route("/v1/messages", post(crate::http_anthropic::anthropic_messages))
         .route("/v1/responses", post(crate::http_responses::responses_create))
-        .layer(CorsLayer::permissive())
+        // The CORS layer goes outside the guard, so it answers preflights.
+        .layer(axum::middleware::from_fn_with_state(Arc::new(access), guard))
+        .layer(cors)
         .with_state(state)
 }
 
@@ -64,13 +198,26 @@ pub fn router(manager: Arc<ModelManager>, store: Arc<ModelStore>) -> Router {
 ///
 /// Runs alongside the gRPC server on a separate port, sharing the same
 /// `ModelManager` and `ModelStore`. The API has no authentication, so bind a
-/// loopback address unless other machines are meant to reach it.
+/// loopback address unless other machines are meant to reach it. It answers
+/// local pages only, and local `Host` names while on loopback:
+/// [`WebAccess::for_addr`].
 pub async fn start_http_server(
     addr: SocketAddr,
     manager: Arc<ModelManager>,
     store: Arc<ModelStore>,
 ) -> anyhow::Result<()> {
-    let app = router(manager, store);
+    start_http_server_with(addr, manager, store, WebAccess::for_addr(addr)).await
+}
+
+/// [`start_http_server`], with `access` deciding which origins and `Host`
+/// names it answers.
+pub async fn start_http_server_with(
+    addr: SocketAddr,
+    manager: Arc<ModelManager>,
+    store: Arc<ModelStore>,
+    access: WebAccess,
+) -> anyhow::Result<()> {
+    let app = router_with(manager, store, access);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "HTTP server listening");
     axum::serve(listener, app).await?;
@@ -2393,5 +2540,141 @@ mod vision_tests {
     fn decode_data_uri_rejects_invalid_base64() {
         let err = decode_data_uri("data:image/png;base64,@@@").unwrap_err();
         assert!(err.to_string().contains("base64 decode"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod web_access_tests {
+    use super::tests::setup_store_and_manager;
+    use super::{WebAccess, is_local_name, is_local_origin, router, router_with, strip_port};
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[test]
+    fn local_origins_are_pages_served_from_this_machine() {
+        for origin in [
+            "http://localhost:3000",
+            "https://localhost",
+            "http://127.0.0.1:8080",
+            "http://[::1]:5173",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "http://LOCALHOST:1",
+        ] {
+            assert!(is_local_origin(origin), "{origin}");
+        }
+        for origin in [
+            "https://evil.example",
+            "null",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example",
+            "http://192.168.1.20:8080",
+            "file://",
+            "",
+        ] {
+            assert!(!is_local_origin(origin), "{origin}");
+        }
+    }
+
+    #[test]
+    fn local_host_names() {
+        assert_eq!(strip_port("localhost:8080"), "localhost");
+        assert_eq!(strip_port("[::1]:8080"), "::1");
+        assert_eq!(strip_port("::1"), "::1");
+        assert_eq!(strip_port("example.com"), "example.com");
+        for name in ["localhost", "127.0.0.1", "127.8.9.10", "::1", "app.localhost", "localhost."] {
+            assert!(is_local_name(name), "{name}");
+        }
+        for name in ["evil.example", "127.0.0.1.nip.io", "192.168.1.20", "0.0.0.0", "::"] {
+            assert!(!is_local_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_server_open_to_other_machines_answers_any_host() {
+        assert!(!WebAccess::for_addr("127.0.0.1:8080".parse().unwrap()).any_host);
+        assert!(!WebAccess::for_addr("[::1]:8080".parse().unwrap()).any_host);
+        assert!(WebAccess::for_addr("0.0.0.0:8080".parse().unwrap()).any_host);
+        assert!(WebAccess::for_addr("192.168.1.20:8080".parse().unwrap()).any_host);
+    }
+
+    async fn send(app: axum::Router, method: &str, headers: &[(&str, &str)]) -> axum::http::Response<Body> {
+        let mut req = axum::http::Request::builder().method(method).uri("/health");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    fn app(access: Option<WebAccess>) -> (tempfile::TempDir, axum::Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mgr) = setup_store_and_manager(dir.path());
+        let app = match access {
+            Some(access) => router_with(mgr, store, access),
+            None => router(mgr, store),
+        };
+        (dir, app)
+    }
+
+    #[tokio::test]
+    async fn a_page_from_another_site_is_refused() {
+        let (_dir, app) = app(None);
+        let resp = send(app, "GET", &[("origin", "https://evil.example"), ("host", "127.0.0.1:8080")]).await;
+        assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn a_local_page_is_answered_with_cors_headers() {
+        let (_dir, app) = app(None);
+        let resp = send(app, "GET", &[("origin", "http://localhost:3000"), ("host", "127.0.0.1:8080")]).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["access-control-allow-origin"], "http://localhost:3000");
+    }
+
+    #[tokio::test]
+    async fn only_a_local_page_gets_a_preflight_approved() {
+        let preflight = |origin: &'static str| {
+            vec![("origin", origin), ("access-control-request-method", "POST"), ("host", "127.0.0.1:8080")]
+        };
+        let (_dir, local) = app(None);
+        let resp = send(local, "OPTIONS", &preflight("http://localhost:5173")).await;
+        assert_eq!(resp.headers()["access-control-allow-origin"], "http://localhost:5173");
+        let (_dir, other) = app(None);
+        let resp = send(other, "OPTIONS", &preflight("https://evil.example")).await;
+        assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    }
+
+    /// DNS rebinding: a site points its own name at 127.0.0.1, so its page's
+    /// requests are same-origin and carry no foreign Origin, only its Host.
+    #[tokio::test]
+    async fn a_foreign_host_is_refused_on_loopback() {
+        let (_dir, app_default) = app(None);
+        assert_eq!(send(app_default, "GET", &[("host", "evil.example:8080")]).await.status(), 403);
+        let (_dir, open) = app(Some(WebAccess { any_host: true, ..WebAccess::default() }));
+        assert_eq!(send(open, "GET", &[("host", "evil.example:8080")]).await.status(), 200);
+        for host in ["localhost:8080", "127.0.0.1:8080", "[::1]:8080"] {
+            let (_dir, app) = app(None);
+            assert_eq!(send(app, "GET", &[("host", host)]).await.status(), 200, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_policy_opens_more_when_asked() {
+        let named = WebAccess { origins: vec!["https://ui.example.com".into()], ..WebAccess::default() };
+        let (_dir, a) = app(Some(named.clone()));
+        assert_eq!(send(a, "GET", &[("origin", "https://ui.example.com")]).await.status(), 200);
+        let (_dir, b) = app(Some(named));
+        assert_eq!(send(b, "GET", &[("origin", "https://other.example")]).await.status(), 403);
+        let (_dir, every) = app(Some(WebAccess { origins: vec!["*".into()], ..WebAccess::default() }));
+        assert_eq!(send(every, "GET", &[("origin", "https://evil.example")]).await.status(), 200);
+        let (_dir, proxied) = app(Some(WebAccess { hosts: vec!["proxy.example".into()], ..WebAccess::default() }));
+        assert_eq!(send(proxied, "GET", &[("host", "proxy.example:443")]).await.status(), 200);
+    }
+
+    /// curl, SDKs and other servers send no Origin; tests and HTTP/1.0 no Host.
+    #[tokio::test]
+    async fn clients_that_send_neither_header_still_work() {
+        let (_dir, app) = app(None);
+        assert_eq!(send(app, "GET", &[]).await.status(), 200);
     }
 }
