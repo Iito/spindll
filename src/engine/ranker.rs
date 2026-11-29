@@ -386,6 +386,17 @@ impl<'a> Words<'a> {
     }
 }
 
+/// `n_feat` features per word, each finite: the two scoring paths' ReLUs
+/// would treat a NaN differently, `score`'s dropping it and the
+/// shortlist's keeping it.
+fn check_features(features: &[f32], words: usize, n_feat: usize) -> anyhow::Result<()> {
+    ensure!(features.len() == words * n_feat, "features must hold {n_feat} values per word");
+    if let Some(i) = features.iter().position(|f| !f.is_finite()) {
+        bail!("feature {} of word {} is {}; features must be finite", i % n_feat, i / n_feat, features[i]);
+    }
+    Ok(())
+}
+
 /// Rows of words handled per pass, to bound the scratch buffers: 256 rows of
 /// hidden activations are 128 KB where a 2000-word shortlist at once is 1 MB.
 const CHUNK: usize = 256;
@@ -512,7 +523,7 @@ impl Ranker {
     }
 
     /// Scores each word as the next word after the context. `features` holds
-    /// `n_feat` values per word.
+    /// `n_feat` finite values per word.
     pub fn score(&mut self, ids: &[u32], offsets: &[u32], features: &[f32]) -> anyhow::Result<Vec<f32>> {
         let expert = self.expert();
         let Self { model, scratch, h, .. } = self;
@@ -520,7 +531,7 @@ impl Ranker {
         let (d, n_feat) = (info.dim, info.n_feat);
         let words = Words::new(ids, offsets, info.buckets)?;
         let n = words.len();
-        ensure!(features.len() == n * n_feat, "features must hold {n_feat} values per word");
+        check_features(features, n, n_feat)?;
         ensure!(!h.is_empty(), "no context set");
 
         let inputs = 3 * d + n_feat;
@@ -568,16 +579,16 @@ impl Ranker {
     }
 
     /// Prepares a fixed list of words (the frequent words suggestions are
-    /// picked from) for [`Ranker::shortlist_scores`]. Costs
-    /// `words × (dim + n_feat + 1)` floats until the next call; an empty list
-    /// frees them.
+    /// picked from) for [`Ranker::shortlist_scores`], with features as in
+    /// [`Ranker::score`]. Costs `words × (dim + n_feat + 1)` floats until the
+    /// next call; an empty list frees them.
     pub fn build_shortlist(&mut self, ids: &[u32], offsets: &[u32], features: &[f32]) -> anyhow::Result<()> {
         let Self { model, scratch, .. } = self;
         let (info, t) = (&model.info, &model.tensors);
         let (d, n_feat) = (info.dim, info.n_feat);
         let words = Words::new(ids, offsets, info.buckets)?;
         let n = words.len();
-        ensure!(features.len() == n * n_feat, "features must hold {n_feat} values per word");
+        check_features(features, n, n_feat)?;
 
         let cols = d + n_feat + 1;
         let cproj_b = model.f32s(t.cproj_b);
@@ -1414,6 +1425,20 @@ mod tests {
         // The shared head is relu(±feature) · [3, 5] + 1.
         assert!(close(with[0] - without[0], 2.0 * 3.0 + 1.0), "{with:?} {without:?}");
         assert!(close(with[1] - without[1], 2.0 * 5.0 + 1.0), "{with:?} {without:?}");
+    }
+
+    #[test]
+    fn features_must_be_finite() {
+        let file = tiny(b"TKR4", 8, 0, false).write();
+        let mut ranker = Ranker::load(file.path()).unwrap();
+        ranker.set_context(&[0], &[0, 1], 0, 1).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let features = [0.5, bad];
+            let error = ranker.score(&[0, 1], &[0, 1, 2], &features).err().unwrap();
+            assert!(format!("{error:#}").contains("feature 0 of word 1"), "{error:#}");
+            let error = ranker.build_shortlist(&[0, 1], &[0, 1, 2], &features).err().unwrap();
+            assert!(format!("{error:#}").contains("must be finite"), "{error:#}");
+        }
     }
 
     #[test]

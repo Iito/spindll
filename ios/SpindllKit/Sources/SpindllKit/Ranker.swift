@@ -90,7 +90,8 @@ public final class Ranker: @unchecked Sendable {
     }
 
     /// How well each word fits after the context. `features` holds
-    /// `info.featureCount` values per word, word after word.
+    /// `info.featureCount` values per word, word after word, none of them
+    /// NaN or infinite.
     public func score(_ words: [[UInt32]], features: [Float]) throws -> [Float] {
         precondition(features.count == words.count * info.featureCount, "features needs featureCount values per word")
         let (ids, offsets) = Self.flatten(words)
@@ -102,9 +103,10 @@ public final class Ranker: @unchecked Sendable {
     }
 
     /// Prepares a fixed list of words (say, the frequent words suggestions
-    /// are picked from) for `shortlistScores`. It replaces the previous list
-    /// and costs `words × (dimension + featureCount + 1)` floats; an empty
-    /// list frees them.
+    /// are picked from) for `shortlistScores`, with features as in `score`.
+    /// It replaces the previous list and costs
+    /// `words × (dimension + featureCount + 1)` floats; an empty list frees
+    /// them.
     public func buildShortlist(_ words: [[UInt32]], features: [Float]) throws {
         precondition(features.count == words.count * info.featureCount, "features needs featureCount values per word")
         let (ids, offsets) = Self.flatten(words)

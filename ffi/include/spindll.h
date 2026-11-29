@@ -161,14 +161,15 @@ int32_t spindll_ranker_set_context(SpindllRanker *ranker, const uint32_t *ids, c
 int32_t spindll_ranker_context(SpindllRanker *ranker, float *vector);
 
 /// Writes to `scores` how well each of `count` words fits after the context.
-/// `features` holds n_feat values per word. Returns 0, or -1.
+/// `features` holds n_feat values per word, none of them NaN or infinite.
+/// Returns 0, or -1.
 int32_t spindll_ranker_score(SpindllRanker *ranker, const uint32_t *ids, const uint32_t *offsets,
                              int32_t count, const float *features, float *scores);
 
-/// Prepares a fixed list of `count` words, with n_feat `features` each, for
-/// spindll_ranker_shortlist_scores. It replaces the previous list and costs
-/// count * (dim + n_feat + 1) floats; an empty list frees them.
-/// Returns 0, or -1.
+/// Prepares a fixed list of `count` words, with n_feat finite `features`
+/// each, for spindll_ranker_shortlist_scores. It replaces the previous
+/// list and costs count * (dim + n_feat + 1) floats; an empty list frees
+/// them. Returns 0, or -1.
 int32_t spindll_ranker_build_shortlist(SpindllRanker *ranker, const uint32_t *ids,
                                        const uint32_t *offsets, int32_t count, const float *features);
 
