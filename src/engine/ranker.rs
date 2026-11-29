@@ -54,7 +54,8 @@ pub struct RankerInfo {
     pub hidden: usize,
     /// Hidden units of each expert, or of the dense head.
     pub expert_hidden: usize,
-    /// Whether an always-on head adds to the chosen expert's score.
+    /// Whether the file holds an always-on head that adds to the chosen
+    /// expert's score. A dense model's is ignored, as in the trainer.
     pub has_shared: bool,
 }
 
@@ -338,7 +339,8 @@ impl Model {
     }
 
     /// The head for a context: the chosen expert (or the dense head), and the
-    /// shared head if the model has one.
+    /// shared head if the model has one. A dense model's shared head is left
+    /// out: the trainer adds it only to an expert, so its weights never train.
     fn heads(&self, expert: usize) -> (Head, Option<Head>) {
         let (t, info) = (&self.tensors, &self.info);
         let (inputs, units) = (3 * info.dim + info.n_feat, info.expert_hidden);
@@ -349,7 +351,7 @@ impl Model {
             b2: self.half(t.b2, expert),
             units,
         };
-        let shared = info.has_shared.then(|| Head {
+        let shared = (info.has_shared && info.experts > 0).then(|| Head {
             w1: t.sw1,
             b1: t.sb1,
             w2: t.sw2,
@@ -1093,10 +1095,13 @@ mod tests {
     /// A model small enough to check by hand: 4 buckets, 2 dims, no
     /// transformer layer, a dense head of 2 hidden units over 1 feature, and
     /// a context of 2 tokens. With no layer, h is the layer norm of the last
-    /// token's vector plus its position, plus the language term.
-    fn tiny(tag: &[u8; 4], bits: u32, shared: bool) -> FileBuilder {
+    /// token's vector plus its position, plus the language term. With one
+    /// expert, that head is behind a router that can only pick it, which is
+    /// how a shared head gets used.
+    fn tiny(tag: &[u8; 4], bits: u32, experts: u32, shared: bool) -> FileBuilder {
+        assert!(experts <= 1, "tiny has one head's weights");
         let (buckets, dim, hidden, n_feat) = (4u32, 2u32, 2u32, 1u32);
-        let mut header = vec![buckets, dim, 0, hidden, 0, 2, 8, bits, u32::from(shared), 2, n_feat];
+        let mut header = vec![buckets, dim, 0, hidden, experts, 2, 8, bits, u32::from(shared), 2, n_feat];
         if tag == b"TKR4" {
             header.push(2);
         }
@@ -1122,6 +1127,9 @@ mod tests {
         f.f16s(&[0.25, -0.25]); // b1
         f.f16s(&[2.0, -1.0]); // w2
         f.f16s(&[0.125]); // b2
+        if experts == 1 {
+            f.zeros(dim as usize + 1); // router weights and bias
+        }
         if shared {
             // Shared head: 2 hidden units that only read the feature.
             f.zeros(12).f16s(&[1.0, -1.0]);
@@ -1267,7 +1275,7 @@ mod tests {
 
     #[test]
     fn the_header_is_read_and_the_length_must_match_exactly() {
-        let file = tiny(b"TKR4", 8, true).write();
+        let file = tiny(b"TKR4", 8, 1, true).write();
         let ranker = Ranker::load(file.path()).unwrap();
         assert_eq!(
             *ranker.info(),
@@ -1279,24 +1287,24 @@ mod tests {
                 max_ngrams: 8,
                 n_feat: 1,
                 n_lang: 2,
-                experts: 0,
+                experts: 1,
                 hidden: 2,
                 expert_hidden: 2,
                 has_shared: true,
             }
         );
-        assert_eq!(Ranker::load(tiny(b"TKR3", 8, false).write().path()).unwrap().info().n_lang, 4);
+        assert_eq!(Ranker::load(tiny(b"TKR3", 8, 0, false).write().path()).unwrap().info().n_lang, 4);
 
-        let mut longer = tiny(b"TKR4", 8, true);
+        let mut longer = tiny(b"TKR4", 8, 1, true);
         longer.bytes.push(0);
         let error = Ranker::load(longer.write().path()).err().unwrap();
         assert!(format!("{error:#}").contains("its header describes"), "{error:#}");
 
-        let mut shorter = tiny(b"TKR4", 8, true);
+        let mut shorter = tiny(b"TKR4", 8, 1, true);
         shorter.bytes.pop();
         assert!(Ranker::load(shorter.write().path()).is_err());
 
-        let mut other = tiny(b"TKR4", 8, true);
+        let mut other = tiny(b"TKR4", 8, 1, true);
         other.bytes[3] = b'9';
         let error = Ranker::load(other.write().path()).err().unwrap();
         assert!(format!("{error:#}").contains("no TKR3 or TKR4 tag"), "{error:#}");
@@ -1304,7 +1312,7 @@ mod tests {
 
     #[test]
     fn a_header_with_absurd_sizes_is_an_error_not_a_crash() {
-        let mut f = tiny(b"TKR4", 8, false);
+        let mut f = tiny(b"TKR4", 8, 0, false);
         for field in [0, 1, 2, 4, 9, 10] {
             let mut bytes = f.bytes.clone();
             bytes[4 + field * 4..8 + field * 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1347,7 +1355,7 @@ mod tests {
 
     #[test]
     fn the_context_vector_is_the_normed_last_token_plus_the_language_term() {
-        let mut f = tiny(b"TKR4", 8, false);
+        let mut f = tiny(b"TKR4", 8, 0, false);
         // Language weights [dim][language]: language 1 adds [0.5, -1] to h.
         let lang_w = 4 + 12 * 4 + 4 * 2 + 8 + 4 * 2;
         f.bytes[lang_w..lang_w + 8].copy_from_slice(&[half(0.0), half(0.5), half(0.0), half(-1.0)].concat());
@@ -1376,7 +1384,7 @@ mod tests {
     #[test]
     fn scores_match_the_head_worked_out_by_hand() {
         for (tag, bits) in [(b"TKR4", 8), (b"TKR3", 8), (b"TKR4", 6)] {
-            let file = tiny(tag, bits, false).write();
+            let file = tiny(tag, bits, 0, false).write();
             let mut ranker = Ranker::load(file.path()).unwrap();
             ranker.set_context(&[0, 1], &[0, 2], 0, 1).unwrap();
             let h = [ranker.context()[0], ranker.context()[1]];
@@ -1396,8 +1404,8 @@ mod tests {
 
     #[test]
     fn the_shared_head_adds_to_the_score() {
-        let plain = tiny(b"TKR4", 8, false).write();
-        let shared = tiny(b"TKR4", 8, true).write();
+        let plain = tiny(b"TKR4", 8, 1, false).write();
+        let shared = tiny(b"TKR4", 8, 1, true).write();
         let (mut a, mut b) = (Ranker::load(plain.path()).unwrap(), Ranker::load(shared.path()).unwrap());
         a.set_context(&[0], &[0, 1], 0, 1).unwrap();
         b.set_context(&[0], &[0, 1], 0, 1).unwrap();
@@ -1409,9 +1417,28 @@ mod tests {
     }
 
     #[test]
+    fn a_dense_model_ignores_its_shared_head() {
+        // model.py's head() returns before the shared head when there are no
+        // experts, so a dense file's shared weights are untrained.
+        let plain = tiny(b"TKR4", 8, 0, false).write();
+        let shared = tiny(b"TKR4", 8, 0, true).write();
+        let (mut a, mut b) = (Ranker::load(plain.path()).unwrap(), Ranker::load(shared.path()).unwrap());
+        assert!(b.info().has_shared);
+        let (ids, offsets, features) = ([2, 2], [0, 1, 2], [2.0, -2.0]);
+        a.set_context(&[0], &[0, 1], 0, 1).unwrap();
+        b.set_context(&[0], &[0, 1], 0, 1).unwrap();
+        let expected = a.score(&ids, &offsets, &features).unwrap();
+        assert_eq!(b.score(&ids, &offsets, &features).unwrap(), expected);
+        b.build_shortlist(&ids, &offsets, &features).unwrap();
+        for (score, expected) in b.shortlist_scores().unwrap().iter().zip(&expected) {
+            assert!(close(*score, *expected), "{score} vs {expected}");
+        }
+    }
+
+    #[test]
     fn the_shortlist_gives_the_scores_of_score() {
         for shared in [false, true] {
-            let file = tiny(b"TKR4", 8, shared).write();
+            let file = tiny(b"TKR4", 8, u32::from(shared), shared).write();
             let mut ranker = Ranker::load(file.path()).unwrap();
             // More words than one chunk, to cross a chunk boundary.
             let n = CHUNK + 3;
@@ -1439,7 +1466,7 @@ mod tests {
 
     #[test]
     fn bad_input_is_an_error() {
-        let file = tiny(b"TKR4", 8, false).write();
+        let file = tiny(b"TKR4", 8, 0, false).write();
         let mut ranker = Ranker::load(file.path()).unwrap();
         assert!(ranker.score(&[0], &[0, 1], &[0.0]).is_err(), "no context yet");
         assert!(ranker.set_context(&[], &[], 0, 1).is_err(), "no tokens");

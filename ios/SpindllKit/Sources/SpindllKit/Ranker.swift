@@ -34,7 +34,8 @@ public final class Ranker: @unchecked Sendable {
         public let hidden: Int
         /// Hidden units of each expert, or of the dense head.
         public let expertHidden: Int
-        /// Whether an always-on head adds to the chosen expert's score.
+        /// Whether the file holds an always-on head that adds to the chosen
+        /// expert's score. A dense model's is ignored, as in the trainer.
         public let hasSharedHead: Bool
     }
 

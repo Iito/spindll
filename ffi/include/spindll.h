@@ -134,7 +134,8 @@ typedef struct SpindllRankerInfo {
     uint32_t hidden;
     /// Hidden units of each expert, or of the dense head.
     uint32_t expert_hidden;
-    /// Whether an always-on head adds to the chosen expert's score.
+    /// Whether the file holds an always-on head that adds to the chosen
+    /// expert's score. A dense model's is ignored, as in the trainer.
     bool has_shared;
 } SpindllRankerInfo;
 
