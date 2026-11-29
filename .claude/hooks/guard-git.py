@@ -737,6 +737,21 @@ def settle(pending):
               file=sys.stderr)
 
 
+def without_redirections(args):
+    """args minus the shell's redirections, which shlex hands over as
+    separate tokens: `2>&1` as 2, >& and 1, and `> out` as > and out."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i].startswith(("<", ">", "&>")):
+            if out and out[-1] in ("0", "1", "2"):
+                out.pop()  # the descriptor in 2>&1
+            i += 2  # the operator and its target
+        else:
+            out.append(args[i])
+            i += 1
+    return out
+
+
 def read_wants(reader, args):
     # A crash in a hook lets the command run, so a reader that fails leaves
     # the publish to the lockfile instead.
@@ -778,13 +793,13 @@ def check(cmd, args):
                     "force-push touching main/next is refused outright. "
                     "Run it in your own terminal if you truly mean it."
                 )
-        require_approval("push", *read_wants(push_wants, args))
+        require_approval("push", *read_wants(push_wants, without_redirections(args)))
 
     if cmd == "gh" and args[:2] in (["pr", "create"], ["pr", "merge"]):
-        require_approval("opening/merging a PR", *read_wants(gh_wants, args))
+        require_approval("opening/merging a PR", *read_wants(gh_wants, without_redirections(args)))
 
     if cmd == "gh" and args[:2] == ["release", "create"]:
-        require_approval("cutting a release", *read_wants(gh_wants, args))
+        require_approval("cutting a release", *read_wants(gh_wants, without_redirections(args)))
 
     if cmd == "git" and args[:1] == ["commit"] and commit_skips_hooks(args[1:]):
         deny("git commit -n is --no-verify, which is banned. " + NO_VERIFY_WHY)

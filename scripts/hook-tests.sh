@@ -308,6 +308,10 @@ want 0 "Authorize with a note"           "git push origin $SHA:refs/heads/test/a
 cards "c18|go|60|proposal|0|Publish: push $S7 to test/proposal|"
 want 2 "a proposal the user saved"       "git push origin $SHA:refs/heads/test/proposal"
 
+cards "c19|go|60|user|0|Publish: push $S7 to test/redirect;Publish: open PR test/redirect into next|"
+want 0 "a push with its output redirected" "git push origin $SHA:refs/heads/test/redirect 2>&1 | tail -2"
+want 0 "a PR with its output redirected"   'gh pr create --base next --head test/redirect --fill > /dev/null 2>&1'
+
 cards "c15|go|60|user|0|Publish: push $S7 to test/cards|"
 HIROBA_CONFIG="$TMP/wrong-token.json" want 2 "a token the inbox refuses" "$PUSH"
 kill "$INBOX" 2>/dev/null
