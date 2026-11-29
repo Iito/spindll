@@ -32,10 +32,10 @@ pub fn shared_backend() -> &'static LlamaBackend {
     BACKEND.get_or_init(|| {
         // Install the log filter BEFORE init so the backend's own ggml /
         // Metal init banners go through it instead of straight to stderr.
+        // Don't call `void_logs()` afterwards: it replaces the filter with a
+        // callback that drops every line, including the device lines.
         crate::engine::suppress_llama_log();
-        let mut backend = LlamaBackend::init().expect("LlamaBackend::init failed");
-        backend.void_logs();
-        backend
+        LlamaBackend::init().expect("LlamaBackend::init failed")
     })
 }
 
@@ -143,20 +143,11 @@ impl InferenceBackend for LlamaCppBackend {
         let size_bytes = model.size();
         let n_ctx = resolve_n_ctx(&model, params.n_ctx, n_ctx_train, size_bytes, params.memory_budget);
 
-        let device = if gpu_layers == 0 {
-            "cpu"
-        } else if cfg!(target_os = "macos") || cfg!(feature = "metal") {
-            "metal"
-        } else if cfg!(feature = "cuda") {
-            "cuda"
-        } else if cfg!(feature = "vulkan") {
-            "vulkan"
-        } else {
-            "cpu"
-        };
+        // Where the layers went is in llama.cpp's own "using device" and
+        // "offloaded N/N layers to GPU" lines, logged just before this one.
         tracing::info!(
             layers = model.n_layer(),
-            device,
+            gpu_layers,
             size_bytes,
             n_ctx,
             n_ctx_train,
