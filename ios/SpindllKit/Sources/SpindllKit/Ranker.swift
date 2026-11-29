@@ -110,26 +110,33 @@ public final class Ranker: @unchecked Sendable {
     public func buildShortlist(_ words: [[UInt32]], features: [Float]) throws {
         precondition(features.count == words.count * info.featureCount, "features needs featureCount values per word")
         let (ids, offsets) = Self.flatten(words)
-        guard spindll_ranker_build_shortlist(handle, ids, offsets, Int32(words.count), features) == 0 else {
-            throw SpindllError.last()
+        try shortlistLock.withLock {
+            guard spindll_ranker_build_shortlist(handle, ids, offsets, Int32(words.count), features) == 0 else {
+                throw SpindllError.last()
+            }
+            shortlistCount = words.count
         }
-        shortlistCount = words.count
     }
 
     /// Scores every shortlist word after the current context, as `score`
     /// would but all at once: a fraction of a millisecond for 2000 words.
     public func shortlistScores() throws -> [Float] {
-        var scores = [Float](repeating: 0, count: shortlistCount)
-        let n = scores.withUnsafeMutableBufferPointer {
-            // A non-NULL pointer even for an empty list.
-            spindll_ranker_shortlist_scores(handle, $0.baseAddress, Int32($0.count))
+        try shortlistLock.withLock {
+            var scores = [Float](repeating: 0, count: shortlistCount)
+            let n = scores.withUnsafeMutableBufferPointer {
+                // A non-NULL pointer even for an empty list.
+                spindll_ranker_shortlist_scores(handle, $0.baseAddress, Int32($0.count))
+            }
+            guard n >= 0 else { throw SpindllError.last() }
+            return Array(scores.prefix(Int(n)))
         }
-        guard n >= 0 else { throw SpindllError.last() }
-        return Array(scores.prefix(Int(n)))
     }
 
-    /// Written by `buildShortlist` only; callers that share a ranker across
-    /// threads build and score a shortlist from the same one.
+    /// Held across each shortlist call into the C API together with the
+    /// count that goes with it, so a `shortlistScores` on one thread sizes
+    /// its buffer for the list a `buildShortlist` on another left behind.
+    private let shortlistLock = NSLock()
+    /// Words in the shortlist, under `shortlistLock`.
     private var shortlistCount = 0
 
     /// The C API's two arrays: every id, and where each word starts (plus

@@ -176,6 +176,9 @@ int32_t spindll_ranker_build_shortlist(SpindllRanker *ranker, const uint32_t *id
 /// Scores every shortlist word after the current context, as
 /// spindll_ranker_score would but all at once. `scores` holds `capacity`
 /// entries, at least the shortlist's count. Returns the count, or -1.
+/// A caller that builds the shortlist on one thread and scores it on
+/// another keeps that count in step with the list under a lock of its own,
+/// as SpindllKit does.
 int32_t spindll_ranker_shortlist_scores(SpindllRanker *ranker, float *scores, int32_t capacity);
 
 #ifdef __cplusplus
