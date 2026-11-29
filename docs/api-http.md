@@ -1,6 +1,6 @@
 # HTTP API
 
-The HTTP server runs on `127.0.0.1:8080` by default (`--host` / `--http-port` change it; requires the `http` feature flag). All endpoints return JSON. CORS is enabled for all origins.
+The HTTP server runs on `127.0.0.1:8080` by default (`--host` / `--http-port` change it; requires the `http` feature flag). All endpoints return JSON. Browsers may call it only from pages served on this machine (`localhost`, `*.localhost`, `127.0.0.1` or `[::1]`, any port); a request from another site gets 403, and `--cors-origin <origin>` allows one. While the server is on loopback, it also refuses a `Host` that isn't a local name, which stops DNS rebinding; `--allow-host <name>` adds one, such as a reverse proxy's.
 
 ## GET /health
 

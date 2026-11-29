@@ -158,7 +158,10 @@ use std::sync::Arc;
 let manager = manager.into_arc(); // not Arc::new(), which disables idle reload
 let store = Arc::new(ModelStore::new(None));
 
-// Get the router without binding to a port
+// Get the router without binding to a port. It answers pages and Host names
+// on this machine only; router_with takes a WebAccess to open it further,
+// for a server other machines reach:
+//   spindll::http::router_with(manager, store, WebAccess { any_host: true, ..Default::default() })
 let spindll_router = spindll::http::router(manager, store);
 
 // Nest it under a prefix, or merge with your own routes
