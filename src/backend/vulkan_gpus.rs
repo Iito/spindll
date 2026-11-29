@@ -37,6 +37,22 @@ pub(crate) struct VulkanGpu {
     pub kind: GpuKind,
 }
 
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: i32 = 1;
+const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: i32 = 2;
+const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
+
+/// A device's kind from its `VkPhysicalDeviceProperties`. ggml-vulkan skips
+/// devices without 16-bit storage buffers, a Vulkan 1.2-era feature, so a
+/// discrete GPU whose driver is older than 1.2 counts as `Other`: hiding the
+/// integrated GPU in its favour could leave nothing ggml can use.
+pub(crate) fn classify(device_type: i32, api_version: u32) -> GpuKind {
+    match device_type {
+        VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU if api_version >= VK_API_VERSION_1_2 => GpuKind::Discrete,
+        VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => GpuKind::Integrated,
+        _ => GpuKind::Other,
+    }
+}
+
 /// The `GGML_VK_VISIBLE_DEVICES` value that keeps only the discrete GPUs, or
 /// `None` to leave ggml-vulkan's choice alone: with no integrated GPU there is
 /// nothing to hide, and with no discrete one the integrated GPU is the best
@@ -91,15 +107,13 @@ pub(crate) unsafe fn hide_integrated_gpus() -> Option<String> {
 /// (`vulkan-1` on Windows, `vulkan` on Linux) for ggml-vulkan.
 #[cfg(all(feature = "vulkan", any(target_os = "windows", target_os = "linux")))]
 mod loader {
-    use super::{GpuKind, VulkanGpu};
+    use super::{VulkanGpu, classify};
     use std::ffi::{c_char, c_void};
     use std::ptr;
 
     const VK_SUCCESS: i32 = 0;
     const VK_INCOMPLETE: i32 = 5;
     const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: i32 = 1;
-    const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: i32 = 1;
-    const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: i32 = 2;
 
     type VkInstance = *mut c_void;
     type VkPhysicalDevice = *mut c_void;
@@ -202,12 +216,10 @@ mod loader {
                     .take_while(|&&c| c != 0)
                     .map(|&c| c as u8)
                     .collect();
-                let kind = match props.device_type {
-                    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => GpuKind::Discrete,
-                    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => GpuKind::Integrated,
-                    _ => GpuKind::Other,
-                };
-                VulkanGpu { name: String::from_utf8_lossy(&name).into_owned(), kind }
+                VulkanGpu {
+                    name: String::from_utf8_lossy(&name).into_owned(),
+                    kind: classify(props.device_type, props.api_version),
+                }
             })
             .collect();
         Some(gpus)
@@ -216,10 +228,26 @@ mod loader {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuKind, VulkanGpu, describe, discrete_only};
+    use super::{GpuKind, VK_API_VERSION_1_2, VulkanGpu, classify, describe, discrete_only};
 
     fn gpu(name: &str, kind: GpuKind) -> VulkanGpu {
         VulkanGpu { name: name.to_string(), kind }
+    }
+
+    #[test]
+    fn classifies_by_device_type_and_driver_version() {
+        let vk_1_3 = (1 << 22) | (3 << 12);
+        let vk_1_1 = (1 << 22) | (1 << 12);
+        assert_eq!(classify(2, vk_1_3), GpuKind::Discrete);
+        assert_eq!(classify(2, VK_API_VERSION_1_2), GpuKind::Discrete);
+        // Too old for ggml-vulkan, so not one to keep in place of the integrated GPU.
+        assert_eq!(classify(2, vk_1_1), GpuKind::Other);
+        assert_eq!(classify(1, vk_1_3), GpuKind::Integrated);
+        assert_eq!(classify(1, vk_1_1), GpuKind::Integrated);
+        // Virtual GPU, CPU renderer, other.
+        for device_type in [0, 3, 4] {
+            assert_eq!(classify(device_type, vk_1_3), GpuKind::Other);
+        }
     }
 
     #[test]
