@@ -514,16 +514,42 @@ fn print_bench_row(label: &str, r: &BenchResult) {
 // Main
 // ---------------------------------------------------------------------------
 
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    // Hiding an integrated GPU from Vulkan sets an environment variable, which
+    // is only sound before the tokio runtime starts its threads. Only commands
+    // that load a model in this process need it.
+    let gpu_note = if loads_models_here(&cli.command) {
+        // SAFETY: no other thread exists yet.
+        unsafe { spindll::backend::prefer_discrete_gpu() }
+    } else {
+        None
+    };
+    run(cli, gpu_note)
+}
+
+/// Whether a command loads models in this process, rather than asking a
+/// running server or touching only the store.
+fn loads_models_here(command: &Commands) -> bool {
+    match command {
+        Commands::Serve { .. } | Commands::Run { .. } => true,
+        #[cfg(feature = "bench")]
+        Commands::Bench { .. } => true,
+        _ => false,
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "spindll=info".into()),
         )
         .init();
-
-    let cli = Cli::parse();
+    if let Some(note) = gpu_note {
+        tracing::info!("{note}");
+    }
 
     match cli.command {
         Commands::Pull { model, quant, gguf, mlx } => {
