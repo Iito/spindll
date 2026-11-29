@@ -1,0 +1,90 @@
+# regress
+
+End-to-end checks for spindll. `regress` drives a built `spindll` binary the
+way a user does: it pulls small models, runs them, starts the server and calls
+its APIs, and checks the replies, where the model ran and how fast. Every
+machine runs the same checks with one command, so a release is tested the same
+way each time instead of by hand.
+
+Unit tests (`cargo test`) cover the modules. `regress` covers what they can't
+reach: the store on disk, the server, a real model on a real GPU. That needs a
+GPU and a model, so it runs on the machines, not in CI.
+
+## Run it
+
+Build spindll, then run the profile for the machine:
+
+```bash
+cargo build --release --features cli,http,vision,mlx   # on a Mac
+cargo run -p regress --release -- --profile mac-mlx
+```
+
+| Profile | Machine | GGUF models run on |
+|---|---|---|
+| `mac-mlx` | Apple Silicon, a build with MLX (the release download is one) | Metal, plus the MLX checks |
+| `mac-metal` | Apple Silicon, a build without MLX | Metal |
+| `windows-vulkan` | Windows, a Vulkan build (the release download is one) | Vulkan |
+| `windows-cuda` | Windows, a CUDA build | CUDA |
+| `linux` | Linux, or WSL | the CPU (`--device vulkan` or `--device cuda` for a GPU) |
+
+To test a release download instead of a local build, pass `--bin`:
+
+```bash
+cargo run -p regress --release -- --profile windows-vulkan --bin C:/spindll/spindll.exe --gpu "RTX 3080"
+```
+
+Other options:
+
+- `--gpu "RTX 3080"`: the GPU llama.cpp uses must have this in its name.
+- `--min-tok-s 300`: the speed floor for the small text model. The defaults
+  (40 tokens/s on Metal, 150 on Vulkan and CUDA, 5 on the CPU) only catch a
+  model running in the wrong place. The report shows the measured speed, so
+  set the floor per machine once you know it.
+- `--only server,mlx`: run some groups only.
+- `--keep`: keep the throwaway homes to look inside them.
+- `--out DIR`, `--hf-home DIR`: where the report goes, and which HuggingFace
+  cache to reuse downloads from.
+
+It prints a table and writes `summary.md` (for people, and for release
+notes), `report.json` (for tools) and every command's full output in `logs/`,
+under `target/regress/<time>-<profile>/`. The exit status is 0 when nothing
+failed.
+
+## What it checks
+
+| Group | Checks |
+|---|---|
+| `store` | pull from HuggingFace; `list`; a re-pull repairs a broken entry; pull, run and `rm` an Ollama model; `import --from-hf` |
+| `run` | a one-shot run answers correctly; the model runs on the expected device with every layer on the GPU; generation speed |
+| `vision` | pull a vision model and its projector; it names the colour in an image; `rm` refuses a name that matches two quants; removing one quant leaves vision working for the other |
+| `server` | `serve` answers `/health` and writes its lockfile; `/v1/models` lists the model once; `/v1/chat/completions`, plain and streamed; a reply cut at `max_tokens` reports `length` and counts every token; `/v1/messages`; `/v1/responses`; the server stops cleanly on SIGTERM and removes its lockfile |
+| `mlx` | the same, for an MLX model, plus a prompt-cache hit giving the same reply as a cold run (`mac-mlx` only) |
+| `cleanup` | `rm` deletes the store entry and keeps the HuggingFace download |
+
+A last check confirms the real `~/.spindll/registry.json` and the server
+lockfile were left alone.
+
+The device check reads llama.cpp's own "using device" and "offloaded N/N
+layers to GPU" lines, which spindll logs from 0.10.0-rc.5. On older binaries
+it is skipped.
+
+## What it touches
+
+- Each run uses throwaway homes in its output directory, with `HOME`,
+  `USERPROFILE` and the temp dir pointed there. The real store and a running
+  server's lockfile are never used.
+- Pulls go through a link to your HuggingFace cache, so the test models
+  (about 1.3 GB the first time) are downloaded once and shared with your own
+  pulls. The Ollama model (92 MB) lands in the throwaway store, so every run
+  downloads it again.
+- `import --from-hf` scans the whole cache, so it gets a private cache holding
+  one model as a hard link.
+- It never runs `rm --purge`, which can delete files outside the store.
+
+## Adding a check
+
+A fix whose behaviour only shows end to end lands with a check here, in the
+same PR (REVIEW.md asks reviewers for it). Checks live in `src/checks.rs`,
+in the group that sets up what they need. Keep them deterministic: small
+models, `temperature: 0` on the server, and answers checked for a word
+rather than a sentence.
