@@ -42,7 +42,7 @@ try ranker.buildShortlist(frequentWords, features: theirFeatures)   // once
 let all = try ranker.shortlistScores()                              // per context, ~0.2 ms for 2000 words
 ```
 
-The file stays memory-mapped and is read in place: embeddings as the quantized integers they are stored as, the other weights as 16-bit floats widened when used. What the ranker allocates is the shortlist, `words × (dimension + featureCount + 1)` floats (about 0.6 MB for 2000 words), and under 0.5 MB of scratch buffers.
+The file stays memory-mapped and is read in place: embeddings as the quantized integers they are stored as, the other weights as 16-bit floats widened when used. What the ranker allocates is the shortlist, `words × (dimension + featureCount + 1)` floats, and its scratch buffers: with 2000 words, each takes under 1% of a keyboard extension's ~76 MB.
 
 ## Memory
 

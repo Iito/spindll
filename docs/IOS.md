@@ -73,10 +73,10 @@ on any platform.
   they are stored as, and the other tensors as 16-bit floats widened when
   used, so the weights stay in clean file-backed pages that don't count
   toward a keyboard extension's ~76 MB. What the ranker allocates is the
-  shortlist, `words × (dim + n_feat + 1)` floats (about 0.6 MB for 2000 words
-  with a 64-dim dense model), and its scratch buffers.
+  shortlist, `words × (dim + n_feat + 1)` floats (under 1% of that budget for
+  2000 words with a 64-dim dense model), and its scratch buffers.
 - **Accelerate on Apple targets.** The shortlist path uses BLAS from
   Accelerate. Elsewhere it uses plain loops.
 - **Measured in TsumuKey** (iPhone 16 Pro Max, replacing an equivalent
-  pure-Swift ranker): about 4 MB lower footprint while typing and 7-9 MB lower
-  at load.
+  pure-Swift ranker): a footprint lower by about 5% of the ~76 MB budget while
+  typing and 9-12% at load.
