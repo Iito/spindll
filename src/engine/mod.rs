@@ -70,18 +70,9 @@ impl Engine {
         let model = LlamaModel::load_from_file(backend, path, &model_params)
             .map_err(|e| anyhow::anyhow!("failed to load model: {e}"))?;
 
-        let device = if gpu_layers == 0 {
-            "cpu"
-        } else if cfg!(target_os = "macos") || cfg!(feature = "metal") {
-            "metal"
-        } else if cfg!(feature = "cuda") {
-            "cuda"
-        } else if cfg!(feature = "vulkan") {
-            "vulkan"
-        } else {
-            "cpu"
-        };
-        tracing::info!(layers = model.n_layer(), device, "model loaded");
+        // Where the layers went is in llama.cpp's own "using device" and
+        // "offloaded N/N layers to GPU" lines, logged just before this one.
+        tracing::info!(layers = model.n_layer(), gpu_layers, "model loaded");
 
         Ok(Self {
             model,
@@ -438,45 +429,242 @@ fn fold_system_into_user(messages: &[(String, String)]) -> Vec<(String, String)>
     rest
 }
 
-/// Suppress llama.cpp's built-in stderr logging.
+/// Route llama.cpp's own log, and ggml's, which `llama_log_set` also covers,
+/// through tracing instead of stderr.
 ///
-/// Installs a callback that drops INFO / DEBUG noise (model metadata
-/// dumps, Metal device discovery, ggml init banners) while forwarding
-/// WARN and ERROR through tracing so real failures aren't silenced.
-/// Idempotent — `llama_log_set` overwrites the previous callback.
+/// By default it keeps two kinds of line and drops the rest (model metadata
+/// dumps, tensor lists, init banners):
+/// - The lines that say where a model runs: the GPUs a backend found, each
+///   device a model loads onto, and how many layers went to the GPU. They are
+///   logged at INFO under `spindll::llama_cpp`, so they show by default.
+///   llama.cpp has no API that reports a model's devices, and spindll's build
+///   flags can't tell a discrete GPU from the integrated one next to it, so
+///   these lines are the only record of where the work ran.
+/// - WARN and ERROR, under the `llama_cpp` target, which the CLI's default
+///   filter hides (`RUST_LOG=llama_cpp=warn` shows them).
+///
+/// `SPINDLL_LLAMA_LOG=debug|info|warn|error` also shows every other line at
+/// that level or above under `spindll::llama_cpp`, for diagnosing a backend.
+///
+/// Idempotent — `llama_log_set` overwrites the previous callback. Never call
+/// `LlamaBackend::void_logs()` after it: that swaps in a callback that drops
+/// every line.
 pub(crate) fn suppress_llama_log() {
+    // Read SPINDLL_LLAMA_LOG now, before llama.cpp logs from its own threads.
+    let _ = llama_log_min_level();
     unsafe {
-        llama_cpp_sys_2::llama_log_set(Some(noop_llama_log), std::ptr::null_mut());
+        llama_cpp_sys_2::llama_log_set(Some(filter_llama_log), std::ptr::null_mut());
     }
 }
 
-unsafe extern "C" fn noop_llama_log(
+/// The lowest llama.cpp level `SPINDLL_LLAMA_LOG` asks to see, if it is set.
+fn llama_log_min_level() -> Option<llama_cpp_sys_2::ggml_log_level> {
+    static MIN: std::sync::OnceLock<Option<llama_cpp_sys_2::ggml_log_level>> =
+        std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_llama_log_level(std::env::var("SPINDLL_LLAMA_LOG").ok().as_deref()))
+}
+
+fn parse_llama_log_level(value: Option<&str>) -> Option<llama_cpp_sys_2::ggml_log_level> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "debug" => Some(llama_cpp_sys_2::GGML_LOG_LEVEL_DEBUG),
+        "info" => Some(llama_cpp_sys_2::GGML_LOG_LEVEL_INFO),
+        "warn" | "warning" => Some(llama_cpp_sys_2::GGML_LOG_LEVEL_WARN),
+        "error" => Some(llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR),
+        _ => None,
+    }
+}
+
+/// Whether a llama.cpp or ggml log line says where work runs: a backend's
+/// device list, a device a model loads onto, or its GPU layer count.
+fn is_placement_line(msg: &str) -> bool {
+    let vulkan_device = msg
+        .strip_prefix("ggml_vulkan: ")
+        .and_then(|rest| rest.split_once(" = "))
+        .is_some_and(|(index, _)| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
+    msg.contains(": using device ") // llama.cpp: one line per device a model uses
+        || msg.contains(" layers to GPU") // "offloaded 35/35 layers to GPU"
+        || msg.starts_with("ggml_vulkan: Found ") // "Found 2 Vulkan devices:"
+        || vulkan_device // "ggml_vulkan: 0 = Intel(R) UHD Graphics 770 (...) | uma: 1 | ..."
+        || msg.starts_with("ggml_cuda_init: found ") // "found 1 CUDA devices (Total VRAM: ...)"
+        || (msg.trim_start().starts_with("Device ") && msg.contains("VRAM:")) // one CUDA device
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlamaLogTarget {
+    /// `spindll::llama_cpp`, shown by the CLI's default filter.
+    Shown,
+    /// `llama_cpp`, hidden by the CLI's default filter.
+    Quiet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlamaLogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Where one llama.cpp log line goes, or `None` to drop it. `min` is the
+/// level `SPINDLL_LLAMA_LOG` asked for.
+fn route_llama_log(
+    level: llama_cpp_sys_2::ggml_log_level,
+    msg: &str,
+    min: Option<llama_cpp_sys_2::ggml_log_level>,
+) -> Option<(LlamaLogTarget, LlamaLogLevel)> {
+    // ggml.h: 0=NONE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR, 5=CONT. CONT continues
+    // the previous line, which is almost always INFO (progress dots).
+    let level = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+        llama_cpp_sys_2::GGML_LOG_LEVEL_INFO
+    } else {
+        level
+    };
+    let severity = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR {
+        LlamaLogLevel::Error
+    } else if level == llama_cpp_sys_2::GGML_LOG_LEVEL_WARN {
+        LlamaLogLevel::Warn
+    } else {
+        LlamaLogLevel::Info
+    };
+    if msg.is_empty() || msg.bytes().all(|b| b == b'.') {
+        return None;
+    }
+    if is_placement_line(msg) {
+        return Some((LlamaLogTarget::Shown, LlamaLogLevel::Info));
+    }
+    if let Some(min) = min {
+        return (level >= min).then_some((LlamaLogTarget::Shown, severity));
+    }
+    (severity != LlamaLogLevel::Info).then_some((LlamaLogTarget::Quiet, severity))
+}
+
+unsafe extern "C" fn filter_llama_log(
     level: llama_cpp_sys_2::ggml_log_level,
     text: *const std::ffi::c_char,
     _user_data: *mut std::ffi::c_void,
 ) {
-    // Current ggml.h enum: 0=NONE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR, 5=CONT.
-    // Forward WARN and ERROR through tracing; drop everything else.
     if text.is_null() {
         return;
     }
-    let lvl = level;
-    if lvl != llama_cpp_sys_2::GGML_LOG_LEVEL_WARN
-        && lvl != llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR
-    {
-        return;
+    let msg = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
+    let msg = msg.trim_end();
+    match route_llama_log(level, msg, llama_log_min_level()) {
+        None => {}
+        Some((LlamaLogTarget::Shown, LlamaLogLevel::Info)) => {
+            tracing::info!(target: "spindll::llama_cpp", "{msg}")
+        }
+        Some((LlamaLogTarget::Shown, LlamaLogLevel::Warn)) => {
+            tracing::warn!(target: "spindll::llama_cpp", "{msg}")
+        }
+        Some((LlamaLogTarget::Shown, LlamaLogLevel::Error)) => {
+            tracing::error!(target: "spindll::llama_cpp", "{msg}")
+        }
+        Some((LlamaLogTarget::Quiet, LlamaLogLevel::Info)) => {
+            tracing::info!(target: "llama_cpp", "{msg}")
+        }
+        Some((LlamaLogTarget::Quiet, LlamaLogLevel::Warn)) => {
+            tracing::warn!(target: "llama_cpp", "{msg}")
+        }
+        Some((LlamaLogTarget::Quiet, LlamaLogLevel::Error)) => {
+            tracing::error!(target: "llama_cpp", "{msg}")
+        }
     }
-    let msg = unsafe { std::ffi::CStr::from_ptr(text) }
-        .to_string_lossy()
-        .trim_end()
-        .to_string();
-    if msg.is_empty() {
-        return;
+}
+
+#[cfg(test)]
+mod llama_log_tests {
+    use super::{LlamaLogLevel, LlamaLogTarget, is_placement_line, parse_llama_log_level, route_llama_log};
+    use llama_cpp_sys_2::{
+        GGML_LOG_LEVEL_CONT, GGML_LOG_LEVEL_DEBUG, GGML_LOG_LEVEL_ERROR, GGML_LOG_LEVEL_INFO,
+        GGML_LOG_LEVEL_WARN,
+    };
+
+    // Lines as llama.cpp 0.1.161 and its ggml backends print them.
+    const USING_DEVICE: &str = "llama_prepare_model_devices: using device Vulkan1 (NVIDIA GeForce RTX 3080) (0000:01:00.0) - 9216 MiB free";
+    const OFFLOADED: &str = "load_tensors: offloaded 35/35 layers to GPU";
+    const VULKAN_FOUND: &str = "ggml_vulkan: Found 2 Vulkan devices:";
+    const VULKAN_DEVICE: &str = "ggml_vulkan: 0 = Intel(R) UHD Graphics 770 (Intel Corporation) | uma: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 65536 | int dot: 1 | matrix cores: none";
+    const CUDA_FOUND: &str = "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 10239 MiB):";
+    const CUDA_DEVICE: &str = "  Device 0: NVIDIA GeForce RTX 3080, compute capability 8.6, VMM: yes, VRAM: 10239 MiB";
+    const METADATA: &str = "llama_model_loader: - kv   0:                       general.architecture str              = gemma3";
+
+    #[test]
+    fn placement_lines_are_recognised() {
+        for line in [USING_DEVICE, OFFLOADED, VULKAN_FOUND, VULKAN_DEVICE, CUDA_FOUND, CUDA_DEVICE] {
+            assert!(is_placement_line(line), "{line}");
+        }
+        assert!(!is_placement_line(METADATA));
+        assert!(!is_placement_line("ggml_vulkan: Compiling shaders = slow"));
+        assert!(!is_placement_line("llama_context: n_ctx_per_seq (2048) < n_ctx_train (131072)"));
     }
-    if lvl == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR {
-        tracing::error!(target: "llama_cpp", "{msg}");
-    } else {
-        tracing::warn!(target: "llama_cpp", "{msg}");
+
+    #[test]
+    fn by_default_placement_shows_and_other_info_drops() {
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_INFO, USING_DEVICE, None),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Info))
+        );
+        // ggml-vulkan prints its device list at DEBUG; it still shows.
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_DEBUG, VULKAN_DEVICE, None),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Info))
+        );
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_INFO, METADATA, None), None);
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_DEBUG, METADATA, None), None);
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_CONT, ".", None), None);
+    }
+
+    #[test]
+    fn by_default_warnings_and_errors_go_to_the_quiet_target() {
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_WARN, "llama_context: n_ctx_per_seq (2048) < n_ctx_train", None),
+            Some((LlamaLogTarget::Quiet, LlamaLogLevel::Warn))
+        );
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_ERROR, "failed to allocate buffer", None),
+            Some((LlamaLogTarget::Quiet, LlamaLogLevel::Error))
+        );
+    }
+
+    #[test]
+    fn spindll_llama_log_shows_everything_at_or_above_its_level() {
+        let info = Some(GGML_LOG_LEVEL_INFO);
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_INFO, METADATA, info),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Info))
+        );
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_DEBUG, METADATA, info), None);
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_WARN, "a warning", info),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Warn))
+        );
+        // CONT continues an INFO line; progress dots alone are never worth a line.
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_CONT, " done", info),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Info))
+        );
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_CONT, "...", info), None);
+        let warn = Some(GGML_LOG_LEVEL_WARN);
+        assert_eq!(route_llama_log(GGML_LOG_LEVEL_INFO, METADATA, warn), None);
+        // Placement lines show whatever level was asked for.
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_INFO, USING_DEVICE, warn),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Info))
+        );
+        assert_eq!(
+            route_llama_log(GGML_LOG_LEVEL_ERROR, "an error", warn),
+            Some((LlamaLogTarget::Shown, LlamaLogLevel::Error))
+        );
+    }
+
+    #[test]
+    fn parses_the_env_value() {
+        assert_eq!(parse_llama_log_level(None), None);
+        assert_eq!(parse_llama_log_level(Some("")), None);
+        assert_eq!(parse_llama_log_level(Some("verbose")), None);
+        assert_eq!(parse_llama_log_level(Some("DEBUG")), Some(GGML_LOG_LEVEL_DEBUG));
+        assert_eq!(parse_llama_log_level(Some(" info ")), Some(GGML_LOG_LEVEL_INFO));
+        assert_eq!(parse_llama_log_level(Some("warning")), Some(GGML_LOG_LEVEL_WARN));
+        assert_eq!(parse_llama_log_level(Some("error")), Some(GGML_LOG_LEVEL_ERROR));
     }
 }
 
