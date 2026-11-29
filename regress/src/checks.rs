@@ -1,0 +1,801 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
+
+//! The checks, in groups that each set up what they need.
+//!
+//! Every check is something a user does or a bug that came back to bite. A
+//! check that needs a step before it (a pull, a running server) is skipped,
+//! not failed, when that step failed: the step's own check says what broke.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+
+use crate::http;
+use crate::proc::{self, Ran, Server, Spindll};
+use crate::profile::{self, Device, Profile};
+use crate::report::{Check, Outcome};
+use crate::sandbox::Sandbox;
+
+const PULL_LIMIT: Duration = Duration::from_secs(30 * 60);
+const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
+const QUICK_LIMIT: Duration = Duration::from_secs(60);
+const SERVER_READY_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+pub const GROUPS: [&str; 6] = ["store", "run", "vision", "server", "mlx", "cleanup"];
+
+pub struct Settings {
+    pub profile: Profile,
+    pub device: Device,
+    pub gpu: Option<String>,
+    pub min_tok_s: f64,
+    pub hf_home: PathBuf,
+    pub out: PathBuf,
+    pub keep: bool,
+}
+
+/// What a check found.
+pub struct Found {
+    outcome: Outcome,
+    detail: String,
+    logs: Vec<PathBuf>,
+    metrics: Value,
+}
+
+impl Found {
+    fn pass(detail: impl Into<String>) -> Found {
+        Found { outcome: Outcome::Pass, detail: detail.into(), logs: vec![], metrics: json!({}) }
+    }
+    fn fail(detail: impl Into<String>) -> Found {
+        Found { outcome: Outcome::Fail, detail: detail.into(), logs: vec![], metrics: json!({}) }
+    }
+    fn skip(detail: impl Into<String>) -> Found {
+        Found { outcome: Outcome::Skip, detail: detail.into(), logs: vec![], metrics: json!({}) }
+    }
+    fn logs(mut self, logs: impl IntoIterator<Item = PathBuf>) -> Found {
+        self.logs.extend(logs);
+        self
+    }
+    fn metrics(mut self, metrics: Value) -> Found {
+        self.metrics = metrics;
+        self
+    }
+}
+
+pub struct Suite {
+    pub settings: Settings,
+    spindll: Spindll,
+    client: Client,
+    pub checks: Vec<Check>,
+    main: Option<Sandbox>,
+    /// The HF blob the text model's store entry resolves to, to show `rm`
+    /// leaves the cache alone.
+    text_blob: Option<PathBuf>,
+    text_pulled: bool,
+}
+
+impl Suite {
+    pub fn new(settings: Settings, spindll: Spindll) -> Result<Suite> {
+        Ok(Suite {
+            settings,
+            spindll,
+            client: http::client()?,
+            checks: Vec::new(),
+            main: None,
+            text_blob: None,
+            text_pulled: false,
+        })
+    }
+
+    fn check(&mut self, id: &str, title: &str, f: impl FnOnce(&mut Suite) -> Result<Found>) -> bool {
+        let started = Instant::now();
+        println!("..  {id}: {title}");
+        // A bug in a check fails that check, rather than ending the run with
+        // its sandboxes left behind.
+        let found = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *self))) {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => Found::fail(format!("{e:#}")),
+            Err(panic) => Found::fail(format!(
+                "the check itself panicked: {}",
+                panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied()).unwrap_or("?")
+            )),
+        };
+        let check = Check {
+            id: id.to_string(),
+            title: title.to_string(),
+            outcome: found.outcome,
+            detail: found.detail,
+            seconds: started.elapsed().as_secs_f64(),
+            logs: found.logs,
+            metrics: found.metrics,
+        };
+        println!("{}  {id}: {}", check.outcome.label(), check.detail);
+        let passed = check.outcome == Outcome::Pass;
+        self.checks.push(check);
+        passed
+    }
+
+    fn passed(&self, id: &str) -> bool {
+        self.checks.iter().any(|c| c.id == id && c.outcome == Outcome::Pass)
+    }
+
+    /// The sandbox most checks share. Its HuggingFace cache is the real one.
+    fn main(&mut self) -> Result<&Sandbox> {
+        if self.main.is_none() {
+            self.main = Some(Sandbox::create(&self.settings.out, "main", Some(&self.settings.hf_home))?);
+        }
+        Ok(self.main.as_ref().expect("just created"))
+    }
+
+    fn run_main(&mut self, label: &str, args: &[&str], limit: Duration) -> Result<Ran> {
+        self.main()?;
+        let sandbox = self.main.as_ref().expect("created above");
+        self.spindll.run(sandbox, label, args, limit)
+    }
+
+    pub fn run_groups(&mut self, groups: &[&str]) {
+        for group in groups {
+            match *group {
+                "store" => self.store(),
+                "run" => self.run_text(),
+                "vision" => self.vision(),
+                "server" => self.server(),
+                "mlx" => self.mlx(),
+                "cleanup" => self.cleanup(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Delete the sandboxes unless asked to keep them.
+    pub fn finish(&mut self) -> Result<()> {
+        if let Some(sandbox) = self.main.take()
+            && !self.settings.keep
+        {
+            sandbox.remove(&self.settings.out)?;
+        }
+        Ok(())
+    }
+
+    // ---- store -------------------------------------------------------------
+
+    /// Pull the text model into the main sandbox, once, as a check.
+    fn ensure_text(&mut self) -> bool {
+        if !self.text_pulled {
+            self.text_pulled = true;
+            self.check("store.pull", "pull a GGUF from HuggingFace", |s| s.pull_text());
+        }
+        self.passed("store.pull")
+    }
+
+    fn text_entry(&mut self) -> Result<PathBuf> {
+        let t = &profile::TEXT;
+        let models = self.main()?.store().join("models");
+        Ok(t.repo.split('/').fold(models, |p, part| p.join(part)).join(t.file))
+    }
+
+    fn pull_text(&mut self) -> Result<Found> {
+        let t = &profile::TEXT;
+        let ran = self.run_main("pull-text", &["pull", t.repo, "--gguf", "--quant", t.quant], PULL_LIMIT)?;
+        if !ran.ok() {
+            return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+        }
+        let entry = self.text_entry()?;
+        if let Err(why) = opens_as_gguf(&entry) {
+            return Ok(Found::fail(why).logs(ran.logs()));
+        }
+        self.text_blob = fs::canonicalize(&entry).ok();
+        let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+        let revision = self.revision(t.repo);
+        let mut detail = format!("{} ({}), {:.0} MB, {}", t.repo, t.quant, size as f64 / 1e6, link_kind(&entry));
+        if revision.as_deref() != Some(t.revision) {
+            detail.push_str(&format!("; revision {} instead of {}", revision.as_deref().unwrap_or("?"), &t.revision[..8]));
+        }
+        Ok(Found::pass(detail).logs(ran.logs()))
+    }
+
+    /// The revision the HuggingFace cache holds for `repo`.
+    fn revision(&self, repo: &str) -> Option<String> {
+        let dir = self.settings.hf_home.join("hub").join(format!("models--{}", repo.replace('/', "--")));
+        fs::read_to_string(dir.join("refs").join("main")).ok().map(|s| s.trim().to_string())
+    }
+
+    fn store(&mut self) {
+        if !self.ensure_text() {
+            return;
+        }
+        self.check("store.list", "list shows what was pulled", |s| {
+            let ran = s.run_main("list", &["list"], QUICK_LIMIT)?;
+            let listed = proc::listed_models(&ran.stdout);
+            let want = format!("{} ({})", profile::TEXT.repo, profile::TEXT.quant);
+            Ok(if listed.contains(&want) {
+                Found::pass(format!("{want} listed"))
+            } else {
+                Found::fail(format!("{want} missing from: {listed:?}"))
+            }
+            .logs(ran.logs()))
+        });
+        self.check("store.repair", "a re-pull repairs a broken store entry", |s| s.repair());
+        self.check("store.ollama", "pull and run a model from Ollama", |s| s.ollama());
+        self.check("store.import", "import --from-hf finds a cached model", |s| s.import());
+    }
+
+    fn repair(&mut self) -> Result<Found> {
+        let entry = self.text_entry()?;
+        let t = &profile::TEXT;
+        // Break it the way a failed Windows pull did in 0.10.0-rc.2: a link to
+        // nothing. Windows, where that needs a privilege, gets no file at all.
+        fs::remove_file(&entry)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(entry.with_file_name("gone.gguf"), &entry)?;
+        let broken = self.run_main("run-broken", &["run", t.repo, profile::CAPITAL_PROMPT, "--max-tokens", "4"], RUN_LIMIT)?;
+        let mut logs = broken.logs();
+        let repulled = self.run_main("repull-text", &["pull", t.repo, "--gguf", "--quant", t.quant], PULL_LIMIT)?;
+        logs.extend(repulled.logs());
+        if broken.ok() {
+            return Ok(Found::fail("a run on the broken entry succeeded").logs(logs));
+        }
+        let said = broken.text().to_lowercase();
+        if !said.contains("missing") && !said.contains("not found") {
+            return Ok(Found::fail(format!("the broken entry failed without saying why: {}", broken.failure())).logs(logs));
+        }
+        if !repulled.ok() {
+            return Ok(Found::fail(format!("the re-pull failed: {}", repulled.failure())).logs(logs));
+        }
+        if let Err(why) = opens_as_gguf(&entry) {
+            return Ok(Found::fail(format!("still broken after the re-pull: {why}")).logs(logs));
+        }
+        Ok(Found::pass("the broken entry failed cleanly, and a re-pull fixed it").logs(logs))
+    }
+
+    fn ollama(&mut self) -> Result<Found> {
+        let m = profile::OLLAMA_TEXT;
+        let pulled = self.run_main("pull-ollama", &["pull", m], PULL_LIMIT)?;
+        if !pulled.ok() {
+            return Ok(Found::fail(pulled.failure()).logs(pulled.logs()));
+        }
+        let ran = self.run_main("run-ollama", &["run", m, "Say hello.", "--max-tokens", "16"], RUN_LIMIT)?;
+        let mut logs = pulled.logs();
+        logs.extend(ran.logs());
+        if !ran.ok() {
+            return Ok(Found::fail(ran.failure()).logs(logs));
+        }
+        let reply = proc::answer(&ran.stdout);
+        if reply.is_empty() {
+            return Ok(Found::fail("the reply was empty").logs(logs));
+        }
+        let removed = self.run_main("rm-ollama", &["rm", m], QUICK_LIMIT)?;
+        logs.extend(removed.logs());
+        if !removed.ok() {
+            return Ok(Found::fail(format!("rm failed: {}", removed.failure())).logs(logs));
+        }
+        let listed = self.run_main("list-after-rm", &["list"], QUICK_LIMIT)?;
+        logs.extend(listed.logs());
+        if proc::listed_models(&listed.stdout).iter().any(|n| n.starts_with("smollm")) {
+            return Ok(Found::fail("still listed after rm").logs(logs));
+        }
+        Ok(Found::pass(format!("{m} answered {:?}, then rm removed it", short(&reply))).logs(logs))
+    }
+
+    /// `import --from-hf` scans the whole HuggingFace cache and hashes what it
+    /// imports, so it gets a private cache holding only the text model, as a
+    /// hard link: the real cache can't be touched, and nothing is copied.
+    fn import(&mut self) -> Result<Found> {
+        let Some(blob) = self.text_blob.clone() else {
+            return Ok(Found::skip("the text model's file wasn't found after the pull"));
+        };
+        let t = &profile::TEXT;
+        let sandbox = Sandbox::create(&self.settings.out, "import", None)?;
+        let snapshot = sandbox
+            .hub()
+            .join(format!("models--{}", t.repo.replace('/', "--")))
+            .join("snapshots")
+            .join(t.revision);
+        fs::create_dir_all(&snapshot)?;
+        let file = snapshot.join(t.file);
+        let how = if fs::hard_link(&blob, &file).is_ok() {
+            "hard link"
+        } else {
+            fs::copy(&blob, &file)?;
+            "copy"
+        };
+        let imported = self.spindll.run(&sandbox, "import-hf", &["import", "--from-hf"], RUN_LIMIT)?;
+        let listed = self.spindll.run(&sandbox, "list-imported", &["list"], QUICK_LIMIT)?;
+        let mut logs = imported.logs();
+        logs.extend(listed.logs());
+        let found = if !imported.ok() {
+            Found::fail(imported.failure())
+        } else if !proc::listed_models(&listed.stdout).iter().any(|n| n.starts_with(t.repo)) {
+            Found::fail(format!("imported, but list doesn't show {}", t.repo))
+        } else if let Err(why) = opens_as_gguf(&file) {
+            Found::fail(format!("the cache file no longer opens: {why}"))
+        } else {
+            Found::pass(format!("imported {} from a private cache ({how})", t.repo))
+        };
+        if !self.settings.keep {
+            sandbox.remove(&self.settings.out)?;
+        }
+        Ok(found.logs(logs))
+    }
+
+    // ---- run ---------------------------------------------------------------
+
+    fn run_text(&mut self) {
+        if !self.ensure_text() {
+            return;
+        }
+        let mut answer_run = None;
+        self.check("run.answer", "a one-shot run answers correctly", |s| {
+            let ran = s.run_main("run-text", &["run", profile::TEXT.repo, profile::CAPITAL_PROMPT, "--max-tokens", "16"], RUN_LIMIT)?;
+            let found = expect_answer(&ran, profile::CAPITAL_ANSWER);
+            answer_run = Some(ran);
+            Ok(found)
+        });
+        let device = self.settings.device;
+        let gpu = self.settings.gpu.clone();
+        self.check("run.device", &format!("the model runs on {}", device.name()), |_| {
+            Ok(match &answer_run {
+                Some(ran) => check_placement(ran, device, gpu.as_deref()),
+                None => Found::skip("no run to read"),
+            })
+        });
+        let floor = self.settings.min_tok_s;
+        self.check("run.speed", &format!("generation runs at {floor} tokens/s or more"), |s| {
+            let ran = s.run_main("run-speed", &["run", profile::TEXT.repo, profile::LONG_PROMPT, "--max-tokens", "64"], RUN_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+            }
+            let Some(g) = proc::generation(&ran.stdout) else {
+                return Ok(Found::fail("no \"generation complete\" line").logs(ran.logs()));
+            };
+            let tok_s = g.tok_s();
+            let detail = format!("{tok_s:.0} tokens/s ({} tokens in {} ms), floor {floor}", g.completion_tokens, g.elapsed_ms);
+            let metrics = json!({"tok_s": (tok_s * 10.0).round() / 10.0, "completion_tokens": g.completion_tokens, "elapsed_ms": g.elapsed_ms});
+            Ok(if tok_s >= floor { Found::pass(detail) } else { Found::fail(detail) }.logs(ran.logs()).metrics(metrics))
+        });
+    }
+
+    // ---- vision ------------------------------------------------------------
+
+    fn vision(&mut self) {
+        let image = self.settings.out.join("red-circle.png");
+        if let Err(e) = fs::write(&image, crate::png::red_circle(256)) {
+            self.check("vision.image", "a vision model names the colour in an image", |_| Ok(Found::fail(format!("writing the image: {e}"))));
+            return;
+        }
+        let image = image.display().to_string();
+        let repo = profile::VISION_REPO;
+        let pulled = self.check("vision.pull", "pull a vision model and its projector", |s| {
+            let ran = s.run_main("pull-vision", &["pull", repo, "--gguf", "--quant", profile::VISION_KEPT], PULL_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+            }
+            let dir = s.main()?.store().join("models").join("ggml-org").join("SmolVLM-256M-Instruct-GGUF");
+            let projectors = files_starting(&dir, "mmproj");
+            let revision = s.revision(repo);
+            let mut detail = format!("{repo} ({}) with {}", profile::VISION_KEPT, projectors.join(", "));
+            if revision.as_deref() != Some(profile::VISION_REVISION) {
+                detail.push_str(&format!("; revision {}", revision.as_deref().unwrap_or("?")));
+            }
+            Ok(if projectors.is_empty() { Found::fail(format!("no projector in {}", dir.display())) } else { Found::pass(detail) }.logs(ran.logs()))
+        });
+        if !pulled {
+            return;
+        }
+        let device = self.settings.device;
+        let ask = |s: &mut Suite, label: &str, model: &str| -> Result<Found> {
+            let ran = s.run_main(label, &["run", model, profile::IMAGE_PROMPT, "--image", &image, "--max-tokens", "8"], RUN_LIMIT)?;
+            let mut found = expect_answer(&ran, profile::IMAGE_ANSWER);
+            if found.outcome == Outcome::Pass {
+                found = check_clip(&ran, device).unwrap_or(found);
+            }
+            Ok(found)
+        };
+        let sees = self.check("vision.image", "a vision model names the colour in an image", |s| ask(s, "run-vision", repo));
+        let mut listed_quants: Vec<String> = Vec::new();
+        self.check("vision.quant-case", "--quant matches a quant whatever its case", |s| {
+            // Already downloaded by the pull above, so this costs no download.
+            let lower = profile::VISION_KEPT.to_lowercase();
+            let ran = s.run_main("pull-vision-lowercase", &["pull", repo, "--gguf", "--quant", &lower], PULL_LIMIT)?;
+            Ok(if ran.ok() {
+                Found::pass(format!("--quant {lower} found the {} file", profile::VISION_KEPT))
+            } else {
+                Found::fail(ran.failure())
+            }
+            .logs(ran.logs()))
+        });
+        let both = self.check("vision.ambiguous-rm", "rm refuses a repo name that matches two quants", |s| {
+            let ran = s.run_main("pull-vision-2", &["pull", repo, "--gguf", "--quant", profile::VISION_REMOVED], PULL_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(format!("pulling the second quant: {}", ran.failure())).logs(ran.logs()));
+            }
+            let rm = s.run_main("rm-ambiguous", &["rm", repo], QUICK_LIMIT)?;
+            let listed = s.run_main("list-two-quants", &["list"], QUICK_LIMIT)?;
+            let mut logs = ran.logs();
+            logs.extend(rm.logs());
+            logs.extend(listed.logs());
+            listed_quants = proc::listed_models(&listed.stdout).into_iter().filter(|n| n.starts_with(repo)).collect();
+            Ok(if rm.ok() {
+                Found::fail("rm deleted a model for an ambiguous name")
+            } else if listed_quants.len() != 2 {
+                Found::fail(format!("{} of the 2 quants are still listed", listed_quants.len()))
+            } else {
+                Found::pass("rm refused, and both quants are still there")
+            }
+            .logs(logs))
+        });
+        if both {
+            // 0.9.2 made rm take the names list prints. A quant listed under
+            // the bare repo name can't be named that way: rm finds it ambiguous.
+            self.check("vision.list-names", "list gives each quant a name rm accepts", |_| {
+                Ok(if listed_quants.iter().any(|n| n == repo) {
+                    Found::fail(format!("one quant is listed as the bare repo name, which rm refuses as ambiguous: {listed_quants:?}"))
+                } else {
+                    Found::pass(format!("listed as {listed_quants:?}"))
+                })
+            });
+            self.check("vision.rm-keeps-projector", "removing one quant leaves vision working for the other", |s| {
+                let dir = s.main()?.store().join("models").join("ggml-org").join("SmolVLM-256M-Instruct-GGUF");
+                let before = files_starting(&dir, "mmproj");
+                let removed = format!("{repo}/{}", profile::VISION_REMOVED_FILE);
+                let rm = s.run_main("rm-one-quant", &["rm", &removed], QUICK_LIMIT)?;
+                if !rm.ok() {
+                    return Ok(Found::fail(format!("rm {removed}: {}", rm.failure())).logs(rm.logs()));
+                }
+                let after = files_starting(&dir, "mmproj");
+                if after.is_empty() {
+                    return Ok(Found::fail(format!("rm took every projector ({}) with it", before.join(", "))).logs(rm.logs()));
+                }
+                // The image run says vision still works, when it worked before.
+                if !sees {
+                    return Ok(Found::pass(format!("{} kept; the image run is left to vision.image", after.join(", "))).logs(rm.logs()));
+                }
+                let found = ask(s, "run-vision-kept", repo)?;
+                Ok(found.logs(rm.logs()))
+            });
+        }
+    }
+
+    // ---- server ------------------------------------------------------------
+
+    fn start_server(&mut self, id: &str, model: &str, label: &str) -> Option<Server> {
+        let mut server = None;
+        self.check(id, &format!("serve {model} and answer /health"), |s| {
+            let (http_port, grpc_port) = (http::free_port()?, http::free_port()?);
+            s.main()?;
+            let sandbox = s.main.as_ref().expect("created above");
+            let mut started = s.spindll.serve(sandbox, label, model, http_port, grpc_port)?;
+            let ready = started.wait_ready(&s.client, SERVER_READY_LIMIT);
+            let logs = started.logs();
+            let lockfile = sandbox.lockfile();
+            let found = match ready {
+                Err(e) => Found::fail(format!("{e:#}")),
+                Ok(_) if !lockfile.is_file() => Found::fail(format!("no lockfile at {}", lockfile.display())),
+                Ok(after) => Found::pass(format!("ready after {:.1} s on port {http_port}", after.as_secs_f64())),
+            };
+            if found.outcome == Outcome::Pass {
+                server = Some(started);
+            }
+            Ok(found.logs(logs))
+        });
+        server
+    }
+
+    fn server(&mut self) {
+        if !self.ensure_text() {
+            return;
+        }
+        let model = profile::TEXT.repo;
+        let Some(mut server) = self.start_server("server.start", model, "serve-text") else {
+            return;
+        };
+        let base = server.base();
+        let logs = server.logs();
+        self.check("server.models", "/v1/models lists the model once", |s| {
+            let (status, reply) = http::get_json(&s.client, &format!("{base}/v1/models"))?;
+            let ids: Vec<&str> = reply["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
+            let matching = ids.iter().filter(|id| id.starts_with(model)).count();
+            Ok(match (status, matching) {
+                (200, 1) => Found::pass(format!("{model} once, among {} listed", ids.len())),
+                (200, n) => Found::fail(format!("{model} listed {n} times: {ids:?}")),
+                (code, _) => Found::fail(format!("HTTP {code}")),
+            })
+        });
+        self.chat_checks("server", &base, model, &logs);
+        self.check("server.load-unload", "/models/{id}/unload and /load swap the model out and back", |s| {
+            let loaded = |s: &Suite| -> Result<Vec<String>> {
+                let (_, status) = http::get_json(&s.client, &format!("{base}/v1/status"))?;
+                Ok(status["models"]["loaded_models"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_string)).collect())
+            };
+            let resident = |names: &[String]| names.iter().any(|n| n.starts_with(model));
+            if !resident(&loaded(s)?) {
+                return Ok(Found::fail("serve didn't preload the model").logs(logs.clone()));
+            }
+            // One path segment: the repo's slash goes encoded.
+            let unload = format!("{base}/models/{}/unload", model.replace('/', "%2F"));
+            let (code, _) = http::post_json(&s.client, &unload, &json!({}))?;
+            if code != 200 || resident(&loaded(s)?) {
+                return Ok(Found::fail(format!("unload answered HTTP {code}, and the model is {}", if resident(&loaded(s)?) { "still loaded" } else { "gone" })).logs(logs.clone()));
+            }
+            let (code, reply) = http::post_json(&s.client, &format!("{base}/load"), &json!({"model": model}))?;
+            if code != 200 || !resident(&loaded(s)?) {
+                return Ok(Found::fail(format!("load answered HTTP {code} {reply}")).logs(logs.clone()));
+            }
+            let body = json!({"model": model, "messages": [{"role": "user", "content": profile::CAPITAL_PROMPT}], "temperature": 0, "max_tokens": 16});
+            let (code, reply) = http::post_json(&s.client, &format!("{base}/v1/chat/completions"), &body)?;
+            Ok(match expect_text(code, http::chat_text(&reply), profile::CAPITAL_ANSWER) {
+                found if found.outcome == Outcome::Pass => Found::pass(format!("unloaded, loaded again, and the next chat {}", found.detail)),
+                found => found,
+            }
+            .logs(logs.clone()))
+        });
+        self.check("server.shutdown", "the server stops cleanly on a signal", |s| {
+            if cfg!(windows) {
+                return Ok(Found::skip("no Ctrl-C signal can be sent to a console program from outside on Windows"));
+            }
+            let lockfile = s.main()?.lockfile();
+            Ok(match server.interrupt(Duration::from_secs(30))? {
+                None => Found::fail("still running 30 s after SIGTERM"),
+                Some(status) if !status.success() => Found::fail(format!("exited with {status}")),
+                Some(_) if lockfile.exists() => Found::fail("the lockfile outlived the server"),
+                Some(_) => Found::pass("exited 0 and removed its lockfile"),
+            }
+            .logs(server.logs()))
+        });
+        server.stop();
+    }
+
+    /// The chat checks that run against any served model, ids prefixed `group`.
+    fn chat_checks(&mut self, group: &str, base: &str, model: &str, logs: &[PathBuf]) {
+        let chat = format!("{base}/v1/chat/completions");
+        let question = json!([{"role": "user", "content": profile::CAPITAL_PROMPT}]);
+        self.check(&format!("{group}.chat"), "/v1/chat/completions answers", |s| {
+            let (status, reply) = http::post_json(&s.client, &chat, &json!({"model": model, "messages": question, "temperature": 0, "max_tokens": 16}))?;
+            Ok(expect_text(status, http::chat_text(&reply), profile::CAPITAL_ANSWER).logs(logs.to_vec()))
+        });
+        self.check(&format!("{group}.stream"), "/v1/chat/completions streams", |s| {
+            let (status, events) = http::post_sse(&s.client, &chat, &json!({"model": model, "messages": question, "temperature": 0, "max_tokens": 16, "stream": true}))?;
+            let found = expect_text(status, Some(http::streamed_text(&events)), profile::CAPITAL_ANSWER);
+            Ok(if found.outcome == Outcome::Pass && events.last().map(String::as_str) != Some("[DONE]") {
+                Found::fail("the stream didn't end with [DONE]")
+            } else {
+                found
+            }
+            .logs(logs.to_vec()))
+        });
+        self.check(&format!("{group}.length"), "a reply cut at max_tokens says so and counts every token", |s| {
+            let body = json!({"model": model, "messages": [{"role": "user", "content": profile::LONG_PROMPT}], "temperature": 0, "max_tokens": 8});
+            let (status, reply) = http::post_json(&s.client, &chat, &body)?;
+            let finish = reply["choices"][0]["finish_reason"].as_str().unwrap_or("?").to_string();
+            let tokens = reply["usage"]["completion_tokens"].as_u64();
+            Ok(match (status, finish.as_str(), tokens) {
+                (200, "length", Some(8)) => Found::pass("finish_reason length, completion_tokens 8"),
+                (200, _, _) => Found::fail(format!("finish_reason {finish}, completion_tokens {tokens:?}; expected length and 8")),
+                (code, _, _) => Found::fail(format!("HTTP {code}")),
+            }
+            .logs(logs.to_vec()))
+        });
+        self.check(&format!("{group}.messages"), "/v1/messages (Anthropic) answers", |s| {
+            let body = json!({"model": model, "max_tokens": 16, "temperature": 0, "messages": question});
+            let (status, reply) = http::post_json(&s.client, &format!("{base}/v1/messages"), &body)?;
+            Ok(expect_text(status, http::messages_text(&reply), profile::CAPITAL_ANSWER).logs(logs.to_vec()))
+        });
+        self.check(&format!("{group}.responses"), "/v1/responses (OpenAI Responses) answers", |s| {
+            let body = json!({"model": model, "input": profile::CAPITAL_PROMPT, "max_output_tokens": 16, "temperature": 0});
+            let (status, reply) = http::post_json(&s.client, &format!("{base}/v1/responses"), &body)?;
+            Ok(expect_text(status, http::responses_text(&reply), profile::CAPITAL_ANSWER).logs(logs.to_vec()))
+        });
+    }
+
+    // ---- mlx ---------------------------------------------------------------
+
+    fn mlx(&mut self) {
+        if !self.settings.profile.has_mlx() {
+            return;
+        }
+        let model = profile::MLX_TEXT;
+        let pulled = self.check("mlx.pull", "pull an MLX model", |s| {
+            let ran = s.run_main("pull-mlx", &["pull", model, "--mlx"], PULL_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+            }
+            let mut detail = format!("{model} pulled");
+            if s.revision(model).as_deref() != Some(profile::MLX_REVISION) {
+                detail.push_str(&format!("; revision {}", s.revision(model).as_deref().unwrap_or("?")));
+            }
+            Ok(Found::pass(detail).logs(ran.logs()))
+        });
+        if !pulled {
+            return;
+        }
+        self.check("mlx.answer", "a one-shot MLX run answers correctly", |s| {
+            let ran = s.run_main("run-mlx", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", "16"], RUN_LIMIT)?;
+            let found = expect_answer(&ran, profile::CAPITAL_ANSWER);
+            Ok(if found.outcome == Outcome::Pass && !ran.text().contains("MLX model loaded") {
+                Found::fail("answered, but not through MLX: no \"MLX model loaded\" line").logs(ran.logs())
+            } else {
+                found
+            })
+        });
+        let Some(mut server) = self.start_server("mlx.serve", model, "serve-mlx") else {
+            return;
+        };
+        let base = server.base();
+        let logs = server.logs();
+        self.check("mlx.cache-hit", "a prompt-cache hit gives the same reply as a cold run", |s| {
+            // Long enough to clear the 16-token floor for prefix reuse.
+            let body = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "List the planets of the solar system in order from the Sun, separated by commas."}],
+                "temperature": 0,
+                "max_tokens": 32,
+            });
+            let url = format!("{base}/v1/chat/completions");
+            let (s1, cold) = http::post_json(&s.client, &url, &body)?;
+            let (s2, warm) = http::post_json(&s.client, &url, &body)?;
+            let (cold, warm) = (http::chat_text(&cold), http::chat_text(&warm));
+            Ok(match (s1, s2, cold, warm) {
+                (200, 200, Some(c), Some(w)) if c == w && !c.is_empty() => Found::pass(format!("both said {:?}", short(&c))),
+                (200, 200, Some(c), Some(w)) => Found::fail(format!("cold {:?}, warm {:?}", short(&c), short(&w))),
+                (a, b, _, _) => Found::fail(format!("HTTP {a} and {b}")),
+            }
+            .logs(logs.clone()))
+        });
+        self.chat_checks("mlx", &base, model, &logs);
+        server.stop();
+    }
+
+    // ---- cleanup -----------------------------------------------------------
+
+    fn cleanup(&mut self) {
+        if !self.passed("store.pull") {
+            return;
+        }
+        self.check("store.rm", "rm deletes the store entry and keeps the HuggingFace download", |s| {
+            let Some(blob) = s.text_blob.clone() else {
+                return Ok(Found::skip("the pulled file's cache path is unknown"));
+            };
+            let name = format!("{} ({})", profile::TEXT.repo, profile::TEXT.quant);
+            let rm = s.run_main("rm-text", &["rm", &name], QUICK_LIMIT)?;
+            let entry = s.text_entry()?;
+            Ok(if !rm.ok() {
+                Found::fail(rm.failure())
+            } else if fs::symlink_metadata(&entry).is_ok() {
+                Found::fail(format!("{} is still there", entry.display()))
+            } else if !blob.is_file() {
+                Found::fail(format!("rm deleted the HuggingFace cache's file {}", blob.display()))
+            } else {
+                Found::pass("the entry is gone, the cached download kept")
+            }
+            .logs(rm.logs()))
+        });
+    }
+}
+
+/// `Err` with the reason when `path` isn't a readable GGUF.
+fn opens_as_gguf(path: &Path) -> std::result::Result<(), String> {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| format!("{} doesn't open: {e}", path.display()))?;
+    if &magic != b"GGUF" {
+        return Err(format!("{} isn't a GGUF", path.display()));
+    }
+    Ok(())
+}
+
+/// How the store holds a file: its own copy, or a link into the cache.
+fn link_kind(path: &Path) -> &'static str {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => "symlink",
+        Ok(m) if hard_links(&m) > 1 => "hard link",
+        Ok(_) => "file",
+        Err(_) => "missing",
+    }
+}
+
+#[cfg(unix)]
+fn hard_links(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+fn hard_links(_meta: &fs::Metadata) -> u64 {
+    1
+}
+
+fn files_starting(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A one-shot run that must succeed with `want` in its reply.
+fn expect_answer(ran: &Ran, want: &str) -> Found {
+    if !ran.ok() {
+        return Found::fail(ran.failure()).logs(ran.logs());
+    }
+    let reply = proc::answer(&ran.stdout);
+    let metrics = proc::generation(&ran.stdout).map_or(json!({}), |g| json!({"tok_s": (g.tok_s() * 10.0).round() / 10.0}));
+    if reply.to_lowercase().contains(want) {
+        Found::pass(format!("said {:?}", short(&reply))).logs(ran.logs()).metrics(metrics)
+    } else {
+        Found::fail(format!("expected {want:?}, got {:?}", short(&reply))).logs(ran.logs()).metrics(metrics)
+    }
+}
+
+/// An HTTP reply that must be 200 with `want` in its text.
+fn expect_text(status: u16, text: Option<String>, want: &str) -> Found {
+    match (status, text) {
+        (200, Some(t)) if t.to_lowercase().contains(want) => Found::pass(format!("said {:?}", short(&t))),
+        (200, Some(t)) => Found::fail(format!("expected {want:?}, got {:?}", short(&t))),
+        (200, None) => Found::fail("no text in the reply"),
+        (code, _) => Found::fail(format!("HTTP {code}")),
+    }
+}
+
+/// Whether llama.cpp put the model where the profile says it should go.
+fn check_placement(ran: &Ran, device: Device, gpu: Option<&str>) -> Found {
+    let p = proc::placement(&ran.text());
+    let logs = ran.logs();
+    if !p.logged() {
+        return Found::skip("this binary doesn't log llama.cpp's device lines (spindll 0.10.0-rc.5 and later do)").logs(logs);
+    }
+    let mut detail = p.describe();
+    if let Some(note) = &p.hidden_note {
+        detail.push_str(&format!("; {note}"));
+    }
+    let metrics = json!({"devices": p.devices.iter().map(|(n, d)| format!("{n} ({d})")).collect::<Vec<_>>(), "offloaded": p.offloaded.map(|(a, b)| format!("{a}/{b}"))});
+    let wrong = match device.prefix() {
+        // On the CPU, llama.cpp may still list a device, but loads no layer on it.
+        None => p.offloaded.is_some_and(|(a, _)| a > 0).then(|| "layers went to a GPU".to_string()),
+        Some(prefix) => {
+            if p.devices.is_empty() {
+                Some("no GPU device was used".into())
+            } else if let Some((name, _)) = p.devices.iter().find(|(n, _)| !n.starts_with(prefix)) {
+                Some(format!("{name} isn't a {} device", device.name()))
+            } else if let Some((a, b)) = p.offloaded.filter(|(a, b)| a < b) {
+                Some(format!("only {a} of {b} layers went to the GPU"))
+            } else {
+                gpu.filter(|w| !p.devices.iter().any(|(_, d)| d.contains(w)))
+                    .map(|want| format!("no device named {want:?}"))
+            }
+        }
+    };
+    match wrong {
+        Some(why) => Found::fail(format!("{why}: {detail}")),
+        None => Found::pass(detail),
+    }
+    .logs(logs)
+    .metrics(metrics)
+}
+
+/// A failed vision check when the image encoder ran somewhere unexpected,
+/// else `None`.
+fn check_clip(ran: &Ran, device: Device) -> Option<Found> {
+    let backend = proc::clip_backend(&ran.text())?;
+    let expected = match device {
+        Device::Metal => ["mtl", "metal"].iter().any(|p| backend.to_lowercase().starts_with(p)),
+        Device::Vulkan => backend.starts_with("Vulkan"),
+        Device::Cuda => backend.starts_with("CUDA"),
+        Device::Cpu => backend.eq_ignore_ascii_case("cpu"),
+    };
+    (!expected).then(|| Found::fail(format!("the image encoder ran on {backend}")).logs(ran.logs()))
+}
+
+/// The first 60 characters of a reply, on one line.
+fn short(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 60 { flat.chars().take(57).collect::<String>() + "..." } else { flat }
+}

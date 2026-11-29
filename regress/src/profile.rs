@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
+
+//! What each machine setup is expected to do, and the models the checks use.
+
+use clap::ValueEnum;
+
+/// The machine setup under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Profile {
+    /// Apple Silicon with the release build: MLX, and GGUF on Metal.
+    MacMlx,
+    /// Apple Silicon with a build without MLX: GGUF on Metal only.
+    MacMetal,
+    /// Windows with a Vulkan build, like the release download.
+    WindowsVulkan,
+    /// Windows with a CUDA build.
+    WindowsCuda,
+    /// Linux. Runs on the CPU unless `--device` says otherwise: WSL has no
+    /// GPU Vulkan driver out of the box.
+    Linux,
+}
+
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::MacMlx => "mac-mlx",
+            Profile::MacMetal => "mac-metal",
+            Profile::WindowsVulkan => "windows-vulkan",
+            Profile::WindowsCuda => "windows-cuda",
+            Profile::Linux => "linux",
+        }
+    }
+
+    /// Where GGUF models should run.
+    pub fn device(self) -> Device {
+        match self {
+            Profile::MacMlx | Profile::MacMetal => Device::Metal,
+            Profile::WindowsVulkan => Device::Vulkan,
+            Profile::WindowsCuda => Device::Cuda,
+            Profile::Linux => Device::Cpu,
+        }
+    }
+
+    pub fn has_mlx(self) -> bool {
+        self == Profile::MacMlx
+    }
+}
+
+/// Where llama.cpp should put a GGUF model's layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Device {
+    Metal,
+    Vulkan,
+    Cuda,
+    Cpu,
+}
+
+impl Device {
+    pub fn name(self) -> &'static str {
+        match self {
+            Device::Metal => "metal",
+            Device::Vulkan => "vulkan",
+            Device::Cuda => "cuda",
+            Device::Cpu => "cpu",
+        }
+    }
+
+    /// The prefix llama.cpp gives this backend's devices, as in
+    /// "using device MTL0", "Vulkan1" or "CUDA0". `None` for the CPU, which
+    /// llama.cpp never lists as a device.
+    pub fn prefix(self) -> Option<&'static str> {
+        match self {
+            Device::Metal => Some("MTL"),
+            Device::Vulkan => Some("Vulkan"),
+            Device::Cuda => Some("CUDA"),
+            Device::Cpu => None,
+        }
+    }
+
+    /// The lowest acceptable speed for the small text model, in tokens/s.
+    /// Coarse on purpose: it catches a model running somewhere it shouldn't
+    /// (the Vulkan slowdown ran an RTX 3080 at CPU speed), it doesn't track
+    /// performance. `--min-tok-s` sets it per machine.
+    pub fn default_min_tok_s(self) -> f64 {
+        match self {
+            Device::Metal => 40.0,
+            Device::Vulkan | Device::Cuda => 150.0,
+            Device::Cpu => 5.0,
+        }
+    }
+}
+
+/// A GGUF in a HuggingFace repo, pulled with `--gguf --quant`.
+pub struct Gguf {
+    pub repo: &'static str,
+    pub quant: &'static str,
+    pub file: &'static str,
+    /// The repo's revision when these checks were written. A different one
+    /// is reported, since its answers may differ.
+    pub revision: &'static str,
+}
+
+/// Small enough to download in a minute and to run anywhere: 491 MB.
+pub const TEXT: Gguf = Gguf {
+    repo: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    quant: "q4_k_m",
+    file: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    revision: "9217f5db79a29953eb74d5343926648285ec7e67",
+};
+
+/// A vision model with two quants and their projectors, so removing one quant
+/// can be checked against the one kept: 175 MB and 328 MB. The quants are
+/// spelled as in the file names: `--quant` matches them case-sensitively
+/// (`q8_0` finds nothing in `SmolVLM-256M-Instruct-Q8_0.gguf`).
+pub const VISION_REPO: &str = "ggml-org/SmolVLM-256M-Instruct-GGUF";
+pub const VISION_KEPT: &str = "Q8_0";
+pub const VISION_REMOVED: &str = "f16";
+/// `rm` takes `<repo>/<file>` for any variant, whatever `list` calls it.
+pub const VISION_REMOVED_FILE: &str = "SmolVLM-256M-Instruct-f16.gguf";
+pub const VISION_REVISION: &str = "b9e4379657e1450d04d02eec8e345667265b0a00";
+
+/// The MLX twin of the text model: 278 MB.
+pub const MLX_TEXT: &str = "mlx-community/Qwen2.5-0.5B-Instruct-4bit";
+pub const MLX_REVISION: &str = "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3";
+
+/// The smallest chat model in the Ollama library: 92 MB. Ollama pulls land in
+/// spindll's own store, so every run downloads it again.
+pub const OLLAMA_TEXT: &str = "smollm:135m";
+
+/// A question every model here answers the same way.
+pub const CAPITAL_PROMPT: &str = "What is the capital of France? Answer with one word.";
+pub const CAPITAL_ANSWER: &str = "paris";
+
+/// A prompt that keeps a model talking, for speed and length limits.
+pub const LONG_PROMPT: &str = "Count from 1 to 200, separated by commas.";
+
+pub const IMAGE_PROMPT: &str = "What color is the circle? Answer with one word.";
+pub const IMAGE_ANSWER: &str = "red";
