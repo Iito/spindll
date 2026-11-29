@@ -1,6 +1,6 @@
 # gRPC API
 
-The gRPC server runs on port 50051 by default and is always available (no feature flag required).
+The gRPC server runs on `127.0.0.1:50051` by default (`--host` / `--port` change it) and is always available (no feature flag required).
 
 ```protobuf
 service Spindll {
