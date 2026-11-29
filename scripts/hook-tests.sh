@@ -180,11 +180,19 @@ def entries():
         sha = hashlib.sha256(c["text"].encode()).hexdigest()
         text = c["text"] + ("Edited after the click.\n" if c["edited"] else "")
         card = "decisions/%s.md" % c["id"]
+        picks, action, head = c["picks"], "chose", "Picked: " + c["picks"]
+        if picks == "-":
+            action = "dismissed"
+        elif picks.startswith("authorize"):  # the Today page's button, with any note
+            picks = picks[len("authorize"):].lstrip(" |")
+            action, head = "accepted", "Accepted: " + picks if picks else "Accepted"
+        fields = {"sha": sha, "card": card, "picks": picks, "action": action}
+        source = {"by": c["by"], "via": "card", "sha": sha, "card": card}
+        if c["by"] == "proposal":  # an agent's proposal the user saved
+            fields, source = {}, dict(source, by="user", proposed_by="some-agent")
         yield {"kind": "decision", "id": c["id"], "title": c["id"],
-               "body": "Picked: %s (2026-11-29 14:25).\n\n%s" % (c["picks"], text),
-               "fields": {"sha": sha, "card": card, "picks": c["picks"],
-                          "action": "dismissed" if c["picks"] == "-" else "chose"},
-               "source": {"by": c["by"], "via": "card", "sha": sha, "card": card},
+               "body": "%s (2026-11-29 14:25).\n\n%s" % (head, text),
+               "fields": fields, "source": source,
                "updated_at": (datetime.now(timezone.utc) - timedelta(seconds=c["age"])).isoformat()}
 
 class Inbox(BaseHTTPRequestHandler):
@@ -224,8 +232,9 @@ printf '{"url": "http://127.0.0.1:%s", "token": "wrong"}' "$PORT" > "$TMP/wrong-
 export HIROBA_CONFIG="$TMP/inbox.json"
 
 # cards '<id>|<picks>|<age s>|<by>|<edited 0/1>|<lead lines; ...>|<lines below ## Decision>' ...
-# sets what the inbox holds. Picks "-" stands for Not now, and "~" for the " | "
-# a Go with conditions carries.
+# sets what the inbox holds. Picks "-" stands for Not now, "authorize" for the
+# Today page's button, and "~" for the " | " before a note; by "proposal" for
+# an agent's proposal the user saved.
 cards() {
   python3 - "$TMP/cards.json" "$@" <<'PY'
 import json, sys
@@ -291,6 +300,13 @@ cards "c14|go|60|user|0|Publish: push $S7 to test/three|"
 touch "$SPINDLL_PUSH_LOCK"
 want 0 "the lockfile covers the other"   "git push origin $SHA:refs/heads/test/three && gh pr create --base next --head test/three --fill"
 want 2 "and is gone after"               'gh pr create --base next --head test/three --fill'
+
+cards "c16|authorize|60|user|0|Publish: push $S7 to test/authorize|"
+want 0 "Authorize on the Today page"     "git push origin $SHA:refs/heads/test/authorize"
+cards "c17|authorize~after CI|60|user|0|Publish: push $S7 to test/authorize|"
+want 0 "Authorize with a note"           "git push origin $SHA:refs/heads/test/authorize"
+cards "c18|go|60|proposal|0|Publish: push $S7 to test/proposal|"
+want 2 "a proposal the user saved"       "git push origin $SHA:refs/heads/test/proposal"
 
 cards "c15|go|60|user|0|Publish: push $S7 to test/cards|"
 HIROBA_CONFIG="$TMP/wrong-token.json" want 2 "a token the inbox refuses" "$PUSH"

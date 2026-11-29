@@ -583,18 +583,29 @@ def card_lines(entry, now):
     above the first ## heading, counts.
     """
     src, fields = entry.get("source") or {}, entry.get("fields") or {}
-    picks, body = fields.get("picks") or "", entry.get("body") or ""
-    if (src.get("by"), src.get("via"), fields.get("action")) != ("user", "card", "chose"):
+    action, picks = fields.get("action"), fields.get("picks") or ""
+    body = entry.get("body") or ""
+    # The hub records a click only on a card in decisions/. A proposal the
+    # user saved is stamped the same way but names who proposed it.
+    if (src.get("by"), src.get("via")) != ("user", "card") or src.get("proposed_by"):
         return []
-    if picks != "go" and not picks.startswith("go |"):
-        return []  # a pick among options isn't a Go
+    if not (src.get("card") or "").startswith("decisions/"):
+        return []
+    # A card without options gets its Go two ways: Authorize on the Today
+    # page records "accepted" with the user's note, Go ahead on the card's
+    # own page "chose" with "go". A pick among options isn't a Go.
+    if action == "accepted":
+        head = "Accepted: %s (" % picks if picks else "Accepted ("
+    elif action == "chose" and (picks == "go" or picks.startswith("go |")):
+        head = "Picked: %s (" % picks
+    else:
+        return []
     try:
         age = now - datetime.fromisoformat(entry["updated_at"]).timestamp()
     except (KeyError, TypeError, ValueError):
         return []
     if not -300 <= age <= CARD_WINDOW:
         return []
-    head = "Picked: %s (" % picks
     m = PICKED_DATE.match(body, len(head)) if body.startswith(head) else None
     text = body[m.end() :] if m else ""
     sha = hashlib.sha256(text.encode()).hexdigest()
