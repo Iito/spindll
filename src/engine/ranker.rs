@@ -1556,6 +1556,70 @@ mod tests {
         assert!(ranker.build_shortlist(&[0], &[0, 1], &[0.0, 0.0]).is_err(), "too many features");
     }
 
+    /// A ranker the trainer made: one transformer layer, a router over two
+    /// experts and a shared head, written by TsumuKey's export.py. The
+    /// expected values are the trainer's own forward pass over the same
+    /// weights, and `testdata/make_ranker_fixture.py` makes both.
+    #[test]
+    fn a_trained_model_scores_what_the_trainer_scores() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), include_bytes!("testdata/ranker-moe-tiny.rank")).unwrap();
+        let mut ranker = Ranker::load(file.path()).unwrap();
+        assert_eq!(
+            *ranker.info(),
+            RankerInfo {
+                buckets: 16,
+                dim: 8,
+                layers: 1,
+                ctx_len: 4,
+                max_ngrams: 8,
+                n_feat: 4,
+                n_lang: 2,
+                experts: 2,
+                hidden: 5,
+                expert_hidden: 3,
+                has_shared: true,
+            }
+        );
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("testdata/ranker-moe-tiny.json")).unwrap();
+        let floats = |v: &serde_json::Value| -> Vec<f32> {
+            v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect()
+        };
+        // Words, or context tokens, as the two arrays the ranker takes.
+        let flatten = |v: &serde_json::Value| -> (Vec<u32>, Vec<u32>) {
+            let (mut ids, mut offsets) = (Vec::new(), vec![0]);
+            for word in v.as_array().unwrap() {
+                ids.extend(word.as_array().unwrap().iter().map(|id| id.as_u64().unwrap() as u32));
+                offsets.push(ids.len() as u32);
+            }
+            (ids, offsets)
+        };
+        let heads = fixture["heads"].as_u64().unwrap() as usize;
+        let (word_ids, word_offsets) = flatten(&fixture["words"]);
+        let features = floats(&fixture["features"]);
+        ranker.build_shortlist(&word_ids, &word_offsets, &features).unwrap();
+
+        let mut worst = 0f32;
+        let mut experts = [0; 2];
+        for (n, case) in fixture["cases"].as_array().unwrap().iter().enumerate() {
+            let (ids, offsets) = flatten(&case["tokens"]);
+            ranker.set_context(&ids, &offsets, case["languages"].as_u64().unwrap() as u32, heads).unwrap();
+            let expert = case["expert"].as_u64().unwrap() as usize;
+            assert_eq!(ranker.expert(), expert, "case {n}");
+            experts[expert] += 1;
+            let one_by_one = ranker.score(&word_ids, &word_offsets, &features).unwrap();
+            let at_once = ranker.shortlist_scores().unwrap();
+            let got = ranker.context().iter().chain(&one_by_one).chain(&at_once);
+            let expected = floats(&case["context"]).into_iter().chain(floats(&case["scores"]).repeat(2));
+            for (a, b) in got.zip(expected) {
+                worst = worst.max((a - b).abs() / (1.0 + b.abs()));
+            }
+        }
+        eprintln!("worst relative difference from the trainer: {worst:e}");
+        assert!(worst < 1e-5, "{worst:e}");
+        assert!(experts.iter().all(|&count| count >= 2), "cases per expert: {experts:?}");
+    }
+
     /// With `SPINDLL_RANKER` set to a real `.rank` file: two heads and many
     /// contexts through a trained transformer, checking the two scoring paths
     /// against each other. `cargo test ranker -- --ignored`.
