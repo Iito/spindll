@@ -16,11 +16,13 @@
 //! rows (word frequencies and flags). This module owns the weights and the
 //! arithmetic: ids and features in, floats out.
 //!
-//! The model file (`.rank`, written by TsumuKey's `export.py`) stays
-//! memory-mapped and is read in place: embeddings as the quantized integers
-//! they are stored as, every other tensor as 16-bit floats widened when used.
-//! Clean file-backed pages don't count toward the memory iOS allows a
-//! keyboard extension, where copies of the weights on the heap would.
+//! The model file (`.rank`, written by TsumuKey's `export.py`) is read in
+//! place: embeddings as the quantized integers they are stored as, every
+//! other tensor as 16-bit floats widened when used. On unix targets, iOS and
+//! macOS included, it stays memory-mapped: clean file-backed pages don't
+//! count toward the memory iOS allows a keyboard extension, where copies of
+//! the weights on the heap would. Elsewhere, Windows included, the file is
+//! read into memory.
 //!
 //! File layout, little endian: `TKR3` or `TKR4`, then u32 buckets, dim,
 //! layers, hidden, experts, context length, max n-grams, embedding bits (8,
@@ -156,7 +158,7 @@ fn product(dims: &[usize]) -> anyhow::Result<usize> {
         .ok_or_else(|| anyhow!("ranker header describes an impossible size"))
 }
 
-/// The weights: the mapped file and where things are in it.
+/// The weights: the file and where things are in it.
 struct Model {
     map: Map,
     info: RankerInfo,
@@ -429,7 +431,8 @@ pub struct Ranker {
 }
 
 impl Ranker {
-    /// Maps a `.rank` file. Fails unless the file is exactly as long as its
+    /// Opens a `.rank` file, memory-mapped on unix targets and read into
+    /// memory elsewhere. Fails unless the file is exactly as long as its
     /// header says.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         Ok(Self {
@@ -1010,7 +1013,7 @@ mod accelerate {
 }
 
 /// A file mapped read-only, so its pages stay clean and the kernel can drop
-/// them under memory pressure.
+/// them under memory pressure. Off unix, the file's bytes on the heap.
 struct Map {
     #[cfg(unix)]
     ptr: *mut libc::c_void,

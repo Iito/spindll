@@ -10,8 +10,11 @@
 // thread. That string stays valid until the next failure on the same thread.
 //
 // Threads: a scorer or a ranker runs its calls one at a time, so it can be
-// shared across threads. Token ids are int32_t. A "token flags" array holds one bool per
-// token id: spindll_scorer_n_vocab() entries.
+// shared across threads.
+//
+// Ids: the scorer's token ids are int32_t, and a "token flags" array holds
+// one bool per token id: spindll_scorer_n_vocab() entries. The ranker's ids
+// are uint32_t n-gram bucket ids, described with the ranker below.
 //
 // Pointers: every pointer must be valid for the length documented next to
 // it. Pointers to zero-length arrays may be NULL.
@@ -105,7 +108,8 @@ int32_t spindll_scorer_extend_greedy(SpindllScorer *scorer, const int32_t *start
                                      int32_t *lengths);
 
 // Ranker: a few-MB model that scores how well a word fits after a context.
-// The file stays memory-mapped. The caller does everything that touches
+// On unix targets, iOS and macOS included, the file stays memory-mapped;
+// elsewhere it is read into memory. The caller does everything that touches
 // text; the ranker takes numbers.
 //
 // A word, or a context token, is its n-gram bucket ids (each below
@@ -139,11 +143,11 @@ typedef struct SpindllRankerInfo {
     bool has_shared;
 } SpindllRankerInfo;
 
-/// Maps a .rank file (TKR3 or TKR4). Returns NULL on failure, including a
+/// Opens a .rank file (TKR3 or TKR4). Returns NULL on failure, including a
 /// file whose length differs from what its header describes.
 SpindllRanker *spindll_ranker_load(const char *path);
 
-/// Frees the ranker and unmaps its file. NULL is a no-op.
+/// Frees the ranker and releases its file. NULL is a no-op.
 void spindll_ranker_free(SpindllRanker *ranker);
 
 /// Fills `info`. Returns 0, or -1.
