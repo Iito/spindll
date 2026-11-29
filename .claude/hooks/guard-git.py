@@ -755,9 +755,13 @@ def check(cmd, args):
     argset = set(args)
 
     if cmd == "git" and args[:1] == ["push"]:
-        if argset & FORCE_FLAGS:
+        # A +refspec and --force-with-lease=<ref> force too, and a branch can
+        # be named refs/heads/<name>.
+        if argset & FORCE_FLAGS or any(
+            a.startswith(("+", "--force-with-lease=")) for a in args
+        ):
             current = git("branch", "--show-current")
-            named = {a.rsplit(":", 1)[-1] for a in args}
+            named = {short_ref(a.lstrip("+").rsplit(":", 1)[-1]) for a in args}
             if (named & PROTECTED) or current in PROTECTED:
                 deny(
                     "force-push touching main/next is refused outright. "

@@ -155,6 +155,13 @@ touch "$SPINDLL_PUSH_LOCK"
 want 0 "push in bash -c with approval"   "bash -c 'git push origin HEAD'"
 want 2 "and that consumed it as well"    "bash -c 'git push origin HEAD'"
 
+echo "== a force push to main or next is refused even with the lockfile =="
+touch "$SPINDLL_PUSH_LOCK"
+want 2 "a +refspec to main"              'git push origin +HEAD:main'
+want 2 "--force to refs/heads/next"      'git push --force origin HEAD:refs/heads/next'
+want 2 "--force-with-lease=<ref> to main" 'git push --force-with-lease=main origin HEAD:main'
+want 0 "and the lockfile was left alone" 'git push origin HEAD'
+
 echo "== an inbox card's Go approves what it names, once =="
 # A stub of the hiroba hub's two read routes, serving decision entries built
 # the way the hub builds them from the cards in $TMP/cards.json.
