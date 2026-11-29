@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
-//! C API over spindll's [`Scorer`], for apps that link spindll as a static
-//! library: on iOS, through the SpindllKit Swift package. The header, and the
-//! contract for every pointer, is `include/spindll.h`.
+//! C API over spindll's [`Scorer`] and [`Ranker`], for apps that link spindll
+//! as a static library: on iOS, through the SpindllKit Swift package. The
+//! header, and the contract for every pointer, is `include/spindll.h`.
 //!
 //! Functions that can fail return NULL or a negative number and leave a
 //! message for `spindll_last_error()`, which is per thread. No panic crosses
 //! into C: each entry point catches it and reports it as an error. A scorer
-//! serializes its own calls, so it can be used from any thread.
+//! or a ranker serializes its own calls, so it can be used from any thread.
 
 // The pointer contracts live in include/spindll.h, the only documentation C
 // callers read; repeating them per function here would only drift.
@@ -18,10 +18,10 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{anyhow, ensure};
-use spindll::engine::{Scorer, ScorerConfig};
+use spindll::engine::{Ranker, Scorer, ScorerConfig};
 
 /// Mirrors `SpindllScorerConfig` in spindll.h.
 #[repr(C)]
@@ -348,6 +348,167 @@ pub unsafe extern "C" fn spindll_scorer_extend_greedy(
     })
 }
 
+/// Mirrors `SpindllRankerInfo` in spindll.h.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpindllRankerInfo {
+    pub buckets: u32,
+    pub dim: u32,
+    pub layers: u32,
+    pub ctx_len: u32,
+    pub max_ngrams: u32,
+    pub n_feat: u32,
+    pub n_lang: u32,
+    pub experts: u32,
+    pub hidden: u32,
+    pub expert_hidden: u32,
+    pub has_shared: bool,
+}
+
+/// The handle behind `SpindllRanker *`.
+pub struct SpindllRanker {
+    ranker: Mutex<Ranker>,
+}
+
+/// Locks the ranker behind `ranker`. A panic inside a call leaves nothing
+/// half-written that a later call trusts, so a poisoned lock is still usable.
+unsafe fn ranker<'a>(ranker: *const SpindllRanker) -> anyhow::Result<MutexGuard<'a, Ranker>> {
+    let handle = unsafe { ranker.as_ref() }.ok_or_else(|| anyhow!("ranker is NULL"))?;
+    Ok(handle.ranker.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// `count` words as n-gram ids: `offsets` holds `count + 1` entries and `ids`
+/// as many as the last one says.
+unsafe fn words<'a>(ids: *const u32, offsets: *const u32, count: i32) -> anyhow::Result<(&'a [u32], &'a [u32])> {
+    let count = length(count, "count")?;
+    ensure!(!offsets.is_null(), "offsets is NULL");
+    let offsets = unsafe { slice(offsets, count + 1, "offsets") }?;
+    let ids = unsafe { slice(ids, offsets[count] as usize, "ids") }?;
+    Ok((ids, offsets))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_load(path: *const c_char) -> *mut SpindllRanker {
+    guard(std::ptr::null_mut(), || {
+        let ranker = Ranker::load(Path::new(unsafe { text(path, "path") }?))?;
+        Ok(Box::into_raw(Box::new(SpindllRanker { ranker: Mutex::new(ranker) })))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_free(ranker: *mut SpindllRanker) {
+    guard((), || {
+        if !ranker.is_null() {
+            drop(unsafe { Box::from_raw(ranker) });
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_info(ranker_ptr: *const SpindllRanker, info: *mut SpindllRankerInfo) -> i32 {
+    guard(-1, || {
+        let ranker = unsafe { ranker(ranker_ptr) }?;
+        let out = unsafe { info.as_mut() }.ok_or_else(|| anyhow!("info is NULL"))?;
+        let i = ranker.info();
+        // Every size came from a u32 header field.
+        *out = SpindllRankerInfo {
+            buckets: i.buckets as u32,
+            dim: i.dim as u32,
+            layers: i.layers as u32,
+            ctx_len: i.ctx_len as u32,
+            max_ngrams: i.max_ngrams as u32,
+            n_feat: i.n_feat as u32,
+            n_lang: i.n_lang as u32,
+            experts: i.experts as u32,
+            hidden: i.hidden as u32,
+            expert_hidden: i.expert_hidden as u32,
+            has_shared: i.has_shared,
+        };
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_set_context(
+    ranker_ptr: *mut SpindllRanker,
+    ids: *const u32,
+    offsets: *const u32,
+    count: i32,
+    languages: u32,
+    heads: i32,
+) -> i32 {
+    guard(-1, || {
+        let (ids, offsets) = unsafe { words(ids, offsets, count) }?;
+        unsafe { ranker(ranker_ptr) }?.set_context(ids, offsets, languages, length(heads, "heads")?)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_context(ranker_ptr: *mut SpindllRanker, vector: *mut f32) -> i32 {
+    guard(-1, || {
+        let ranker = unsafe { ranker(ranker_ptr) }?;
+        let h = ranker.context();
+        ensure!(!h.is_empty(), "no context set");
+        unsafe { slice_mut(vector, h.len(), "vector") }?.copy_from_slice(h);
+        Ok(i32::try_from(ranker.expert())?)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_score(
+    ranker_ptr: *mut SpindllRanker,
+    ids: *const u32,
+    offsets: *const u32,
+    count: i32,
+    features: *const f32,
+    scores: *mut f32,
+) -> i32 {
+    guard(-1, || {
+        let (ids, offsets) = unsafe { words(ids, offsets, count) }?;
+        let count = offsets.len() - 1;
+        let mut ranker = unsafe { ranker(ranker_ptr) }?;
+        let features = unsafe { slice(features, count * ranker.info().n_feat, "features") }?;
+        let values = ranker.score(ids, offsets, features)?;
+        unsafe { slice_mut(scores, count, "scores") }?.copy_from_slice(&values);
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_build_shortlist(
+    ranker_ptr: *mut SpindllRanker,
+    ids: *const u32,
+    offsets: *const u32,
+    count: i32,
+    features: *const f32,
+) -> i32 {
+    guard(-1, || {
+        let (ids, offsets) = unsafe { words(ids, offsets, count) }?;
+        let mut ranker = unsafe { ranker(ranker_ptr) }?;
+        let features = unsafe { slice(features, (offsets.len() - 1) * ranker.info().n_feat, "features") }?;
+        ranker.build_shortlist(ids, offsets, features)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spindll_ranker_shortlist_scores(
+    ranker_ptr: *mut SpindllRanker,
+    scores: *mut f32,
+    capacity: i32,
+) -> i32 {
+    guard(-1, || {
+        let mut ranker = unsafe { ranker(ranker_ptr) }?;
+        let n = ranker.shortlist_len();
+        ensure!(length(capacity, "capacity")? >= n, "scores holds fewer than the shortlist's {n} words");
+        let values = ranker.shortlist_scores()?;
+        unsafe { slice_mut(scores, n, "scores") }?.copy_from_slice(&values);
+        Ok(i32::try_from(n)?)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +658,68 @@ mod tests {
         assert_eq!(tokens[0], starts[0]);
         assert_eq!(tokens[3], starts[1]);
         unsafe { spindll_scorer_free(scorer) };
+    }
+
+    #[test]
+    fn ranker_null_arguments_are_errors_not_crashes() {
+        let ranker = unsafe { spindll_ranker_load(c"/nonexistent/model.rank".as_ptr()) };
+        assert!(ranker.is_null());
+        assert!(last_error().contains("can't read ranker"), "{}", last_error());
+        assert!(unsafe { spindll_ranker_load(std::ptr::null()) }.is_null());
+        assert!(last_error().contains("path is NULL"));
+        let mut info = SpindllRankerInfo::default();
+        assert_eq!(unsafe { spindll_ranker_info(std::ptr::null(), &mut info) }, -1);
+        assert!(last_error().contains("ranker is NULL"));
+        let rc = unsafe { spindll_ranker_set_context(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, 0, 4) };
+        assert_eq!(rc, -1);
+        assert!(last_error().contains("offsets is NULL"));
+        assert_eq!(unsafe { spindll_ranker_shortlist_scores(std::ptr::null_mut(), std::ptr::null_mut(), 0) }, -1);
+        unsafe { spindll_ranker_free(std::ptr::null_mut()) };
+    }
+
+    /// Reads a `.rank` file from `SPINDLL_RANKER`:
+    /// `cargo test -p spindll-ffi -- --ignored ranker`.
+    #[test]
+    #[ignore] // requires a ranker file
+    fn the_c_api_gives_the_rust_rankers_answers() {
+        let path = std::env::var("SPINDLL_RANKER").expect("set SPINDLL_RANKER to a .rank file");
+        let c_path = CString::new(path.clone()).unwrap();
+        let ranker = unsafe { spindll_ranker_load(c_path.as_ptr()) };
+        assert!(!ranker.is_null(), "{}", last_error());
+        let mut rust = Ranker::load(Path::new(&path)).unwrap();
+
+        let mut info = SpindllRankerInfo::default();
+        assert_eq!(unsafe { spindll_ranker_info(ranker, &mut info) }, 0, "{}", last_error());
+        assert_eq!((info.dim as usize, info.n_feat as usize), (rust.info().dim, rust.info().n_feat));
+
+        let mut h = vec![0f32; info.dim as usize];
+        assert_eq!(unsafe { spindll_ranker_context(ranker, h.as_mut_ptr()) }, -1);
+        assert!(last_error().contains("no context set"));
+
+        let ids: Vec<u32> = (0..30u32).map(|i| i.wrapping_mul(2_654_435_761) % info.buckets).collect();
+        let offsets = [0u32, 10, 20, 30];
+        assert_eq!(unsafe { spindll_ranker_set_context(ranker, ids.as_ptr(), offsets.as_ptr(), 3, 0b11, 4) }, 0);
+        rust.set_context(&ids, &offsets, 0b11, 4).unwrap();
+        let expert = unsafe { spindll_ranker_context(ranker, h.as_mut_ptr()) };
+        assert_eq!(expert, rust.expert() as i32, "{}", last_error());
+        assert_eq!(h, rust.context());
+
+        let features: Vec<f32> = (0..3 * info.n_feat).map(|i| (i % 5) as f32 / 8.0).collect();
+        let mut scores = [0f32; 3];
+        let rc = unsafe {
+            spindll_ranker_score(ranker, ids.as_ptr(), offsets.as_ptr(), 3, features.as_ptr(), scores.as_mut_ptr())
+        };
+        assert_eq!(rc, 0, "{}", last_error());
+        assert_eq!(scores.to_vec(), rust.score(&ids, &offsets, &features).unwrap());
+
+        let rc = unsafe { spindll_ranker_build_shortlist(ranker, ids.as_ptr(), offsets.as_ptr(), 3, features.as_ptr()) };
+        assert_eq!(rc, 0, "{}", last_error());
+        assert_eq!(unsafe { spindll_ranker_shortlist_scores(ranker, scores.as_mut_ptr(), 2) }, -1);
+        assert!(last_error().contains("fewer than the shortlist"));
+        assert_eq!(unsafe { spindll_ranker_shortlist_scores(ranker, scores.as_mut_ptr(), 3) }, 3);
+        rust.build_shortlist(&ids, &offsets, &features).unwrap();
+        assert_eq!(scores.to_vec(), rust.shortlist_scores().unwrap());
+
+        unsafe { spindll_ranker_free(ranker) };
     }
 }

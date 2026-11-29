@@ -1,6 +1,6 @@
 # SpindllKit
 
-Swift package for spindll's `Scorer` on iOS: the next-token distribution after a context, candidate scoring, and short greedy extensions. It's built for keyboards, which re-score a growing context on every keystroke.
+Swift package for spindll on iOS. `Scorer` runs a small language model: the next-token distribution after a context, candidate scoring, and short greedy extensions. `Ranker` runs a much smaller word ranker. Both are built for keyboards, which re-score a growing context on every keystroke.
 
 ## Build
 
@@ -28,6 +28,21 @@ let scores = try scorer.score([" park", " moon"], terminators: ends)
 ```
 
 Each `setContext` only decodes the tokens past the prefix it shares with the previous context. Calls run one at a time, so a scorer can be shared across threads. Errors throw `SpindllError` with spindll's message.
+
+## Ranker
+
+`Ranker` scores how well a word fits after a context with a model of a few MB (a `.rank` file: a small transformer over the last tokens, then a dense or mixture-of-experts head). It takes numbers, not text: a word or a context token is the bucket ids of its hashed character n-grams, and each word comes with `info.featureCount` features. The app tokenizes, hashes and builds the features, the way its model was trained.
+
+```swift
+let ranker = try Ranker(path: path)
+try ranker.setContext(tokens, languages: 0b11, heads: 4)   // [[UInt32]], one array per token
+let scores = try ranker.score(words, features: features)   // featureCount values per word
+
+try ranker.buildShortlist(frequentWords, features: theirFeatures)   // once
+let all = try ranker.shortlistScores()                              // per context, ~0.2 ms for 2000 words
+```
+
+The file stays memory-mapped and is read in place: embeddings as the quantized integers they are stored as, the other weights as 16-bit floats widened when used. What the ranker allocates is the shortlist, `words × (dimension + featureCount + 1)` floats, and its scratch buffers: with 2000 words, each takes under 1% of a keyboard extension's ~76 MB.
 
 ## Memory
 
