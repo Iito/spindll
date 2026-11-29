@@ -5,26 +5,27 @@
 
 pub mod service;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use crate::engine::ModelManager;
 use crate::model_store::ModelStore;
 use crate::proto::spindll_server::SpindllServer;
 
-/// Start the gRPC server on the given port.
+/// Start the gRPC server on the given address.
 ///
-/// Binds to `0.0.0.0:<port>` and serves until the process exits or a shutdown
-/// signal arrives. The server exposes generate, chat, load/unload, pull, list,
-/// status, prefill, and delete RPCs.
+/// Serves until the process exits or a shutdown signal arrives. The server
+/// exposes generate, chat, load/unload, pull, list, status, prefill, and
+/// delete RPCs, with no authentication: bind a loopback address unless other
+/// machines are meant to reach it.
 ///
 /// Returns on SIGINT/SIGTERM so the caller can clean up — without that the
 /// lockfile survives every ordinary Ctrl-C, and the next client command reads
 /// a dead server's ports out of it.
 pub async fn start_server(
-    port: u16,
+    addr: SocketAddr,
     manager: Arc<ModelManager>,
     model_store: Arc<ModelStore>,
 ) -> anyhow::Result<()> {
-    let addr = format!("0.0.0.0:{port}").parse()?;
     let svc = service::SpindllService::new(manager, model_store);
 
     tracing::info!(%addr, "gRPC server listening");
