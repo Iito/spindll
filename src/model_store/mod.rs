@@ -1857,11 +1857,22 @@ mod tests {
     }
 
     #[test]
-    fn display_name_hf_gguf_fp16_no_quant_tag() {
-        // fp16 files have no quant tag — display just the repo name.
+    fn display_name_hf_gguf_f16_gets_its_tag() {
+        // A bare repo name for an f16 file made it un-removable by the name
+        // `list` printed whenever the repo held another quant: rm found the
+        // bare name ambiguous.
         let entry = gguf_entry("Qwen/Qwen2.5-3B-Instruct-GGUF", "qwen2.5-3b-f16.gguf");
         let name = display_name("Qwen/Qwen2.5-3B-Instruct-GGUF/qwen2.5-3b-f16.gguf", &entry);
-        assert_eq!(name, "Qwen/Qwen2.5-3B-Instruct-GGUF");
+        assert_eq!(name, "Qwen/Qwen2.5-3B-Instruct-GGUF (f16)");
+    }
+
+    #[test]
+    fn display_name_q8_0_and_f16_of_one_repo_are_both_tagged() {
+        let repo = "ggml-org/SmolVLM-256M-Instruct-GGUF";
+        let q8 = gguf_entry(repo, "SmolVLM-256M-Instruct-Q8_0.gguf");
+        let f16 = gguf_entry(repo, "SmolVLM-256M-Instruct-f16.gguf");
+        assert_eq!(display_name(&format!("{repo}/SmolVLM-256M-Instruct-Q8_0.gguf"), &q8), format!("{repo} (q8_0)"));
+        assert_eq!(display_name(&format!("{repo}/SmolVLM-256M-Instruct-f16.gguf"), &f16), format!("{repo} (f16)"));
     }
 
     #[test]
