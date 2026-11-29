@@ -540,8 +540,11 @@ impl Suite {
             // One path segment: the repo's slash goes encoded.
             let unload = format!("{base}/models/{}/unload", model.replace('/', "%2F"));
             let (code, _) = http::post_json(&s.client, &unload, &json!({}))?;
-            if code != 200 || resident(&loaded(s)?) {
-                return Ok(Found::fail(format!("unload answered HTTP {code}, and the model is {}", if resident(&loaded(s)?) { "still loaded" } else { "gone" })).logs(logs.clone()));
+            if code != 200 {
+                return Ok(Found::fail(format!("unload answered HTTP {code}")).logs(logs.clone()));
+            }
+            if resident(&loaded(s)?) {
+                return Ok(Found::fail("unload answered 200, but the model is still loaded").logs(logs.clone()));
             }
             let (code, reply) = http::post_json(&s.client, &format!("{base}/load"), &json!({"model": model}))?;
             if code != 200 || !resident(&loaded(s)?) {
