@@ -858,15 +858,22 @@ fn gemm(transpose_b: bool, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c
     }
     #[cfg(target_vendor = "apple")]
     accelerate::gemm(transpose_b, m, n, k, a, b, c);
+    // A row of c at a time, reading b in the order it's stored: a row of b
+    // adds into the whole row of c, or with b transposed, each row of b is a
+    // dot product. Each value of c sums its terms in the same order either way.
     #[cfg(not(target_vendor = "apple"))]
-    for row in 0..m {
-        let x = &a[row * k..(row + 1) * k];
-        for col in 0..n {
-            let mut s = 0f32;
-            for (i, value) in x.iter().enumerate() {
-                s += value * if transpose_b { b[col * k + i] } else { b[i * n + col] };
+    for (x, out) in a.chunks_exact(k).zip(c.chunks_exact_mut(n)).take(m) {
+        if transpose_b {
+            for (value, column) in out.iter_mut().zip(b.chunks_exact(k)) {
+                *value = x.iter().zip(column).fold(0.0, |s, (x, w)| s + x * w);
             }
-            c[row * n + col] = s;
+        } else {
+            out.fill(0.0);
+            for (&x, row) in x.iter().zip(b.chunks_exact(n)) {
+                for (value, w) in out.iter_mut().zip(row) {
+                    *value += x * w;
+                }
+            }
         }
     }
 }
