@@ -28,6 +28,13 @@ cargo clippy --features "$FEATS" --all-targets --locked -- -D warnings
 echo "==> cargo test --features $FEATS --lib --bins"
 cargo test --features "$FEATS" --lib --bins
 
+# The end-to-end harness needs a model and a GPU to run its checks, but its
+# own code is plain Rust: keep it linted and its unit tests green.
+echo "==> cargo clippy -p regress --all-targets --locked -- -D warnings"
+cargo clippy -p regress --all-targets --locked -- -D warnings
+echo "==> cargo test -p regress --locked"
+cargo test -p regress --locked
+
 # The hooks are the enforcement layer for the AGENTS.md hard rules. They are
 # shell-speed to test, so there is no excuse for them rotting silently.
 echo "==> hook tests"

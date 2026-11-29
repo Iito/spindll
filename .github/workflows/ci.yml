@@ -59,6 +59,12 @@ jobs:
       - name: Run tests
         run: cargo test --features cli,http,bench
 
+      # The end-to-end checks need a model and a GPU, so they run on the
+      # machines (regress/README.md). This builds the harness and runs its
+      # unit tests, which keeps its Windows-only code compiling.
+      - name: Test the regress harness
+        run: cargo test -p regress --locked
+
   clippy:
     runs-on: ubuntu-latest
     steps:
