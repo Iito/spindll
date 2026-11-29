@@ -2,6 +2,7 @@
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
 use clap::{Parser, Subcommand};
+use std::net::{IpAddr, SocketAddr};
 
 /// Spindll — a Rust-native GGUF inference engine.
 #[derive(Parser)]
@@ -74,6 +75,13 @@ enum Commands {
         /// Port to listen on
         #[arg(long, default_value = "50051")]
         port: u16,
+
+        /// Address to listen on, for gRPC and HTTP (0.0.0.0 = all interfaces)
+        ///
+        /// The default keeps the server on this machine. The API has no
+        /// authentication, so only open it to a network you trust.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
 
         /// Default context size for loaded models
         #[arg(long, default_value = "2048")]
@@ -574,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Serve {
             model,
             port,
+            host,
             ctx_size,
             gpu_layers,
             budget,
@@ -678,13 +687,21 @@ async fn main() -> anyhow::Result<()> {
                 println!("{} ready", resolved.key);
             }
 
+            if !host.is_loopback() {
+                eprintln!(
+                    "warning: listening on {host}: other machines can reach this server, \
+                     and its API has no authentication"
+                );
+            }
+
             #[cfg(feature = "http")]
             if http_port > 0 {
                 let http_mgr = manager.clone();
                 let http_store = store.clone();
+                let http_addr = SocketAddr::new(host, http_port);
                 tokio::spawn(async move {
                     if let Err(e) =
-                        spindll::http::start_http_server(http_port, http_mgr, http_store).await
+                        spindll::http::start_http_server(http_addr, http_mgr, http_store).await
                     {
                         tracing::error!("HTTP server error: {e}");
                     }
@@ -695,7 +712,8 @@ async fn main() -> anyhow::Result<()> {
 
             let effective_http_port = if cfg!(feature = "http") { http_port } else { 0 };
             spindll::lockfile::Lockfile::write(port, effective_http_port)?;
-            let result = spindll::grpc::start_server(port, manager, store).await;
+            let result =
+                spindll::grpc::start_server(SocketAddr::new(host, port), manager, store).await;
             spindll::lockfile::Lockfile::remove();
             result?;
         }
@@ -1143,6 +1161,26 @@ mod tests {
         assert_eq!(requested_kv_scheme(None), None);
         assert_eq!(requested_kv_scheme(Some("turbo8v3")), Some("turbo8v3"));
         assert!(apply_kv_scheme(requested_kv_scheme(Some("f16"))).is_ok());
+    }
+
+    /// The API has no authentication, so `serve` must not open it to the
+    /// network unless told to.
+    #[test]
+    fn serve_binds_loopback_unless_given_a_host() {
+        use clap::Parser;
+        use std::net::Ipv4Addr;
+
+        let host = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Serve { host, .. } => host,
+            _ => panic!("expected serve"),
+        };
+        assert_eq!(host(&["spindll", "serve"]), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            host(&["spindll", "serve", "--host", "0.0.0.0"]),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(host(&["spindll", "serve", "--host", "::"]), "::".parse::<IpAddr>().unwrap());
+        assert!(Cli::try_parse_from(["spindll", "serve", "--host", "not-an-address"]).is_err());
     }
 
     /// `serve --ram-cache <model>` must not bind the model name to the flag.

@@ -6,6 +6,7 @@
 //! Provides the same capabilities as the gRPC server in a browser-friendly
 //! format. The `/chat` endpoint streams tokens via Server-Sent Events.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -59,18 +60,18 @@ pub fn router(manager: Arc<ModelManager>, store: Arc<ModelStore>) -> Router {
         .with_state(state)
 }
 
-/// Start the HTTP/SSE server on the given port.
+/// Start the HTTP/SSE server on the given address.
 ///
 /// Runs alongside the gRPC server on a separate port, sharing the same
-/// `ModelManager` and `ModelStore`.
+/// `ModelManager` and `ModelStore`. The API has no authentication, so bind a
+/// loopback address unless other machines are meant to reach it.
 pub async fn start_http_server(
-    port: u16,
+    addr: SocketAddr,
     manager: Arc<ModelManager>,
     store: Arc<ModelStore>,
 ) -> anyhow::Result<()> {
     let app = router(manager, store);
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "HTTP server listening");
     axum::serve(listener, app).await?;
     Ok(())
