@@ -21,6 +21,20 @@ pub fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// This machine's address on its network, if it has one: the source address
+/// of a route to a documentation-only address. A UDP `connect` sends nothing.
+pub fn lan_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Whether something answers a TCP connection at `ip:port` within two seconds.
+pub fn answers(ip: std::net::IpAddr, port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(2)).is_ok()
+}
+
 /// POST a JSON body; returns the status and the parsed reply (`Null` if the
 /// reply isn't JSON).
 pub fn post_json(client: &Client, url: &str, body: &Value) -> Result<(u16, Value)> {

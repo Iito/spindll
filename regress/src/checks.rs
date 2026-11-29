@@ -495,6 +495,28 @@ impl Suite {
         };
         let base = server.base();
         let logs = server.logs();
+        let http_port = server.http;
+        // The API has no authentication, so `serve` without --host must keep it
+        // on this machine. 0.10.0-rc.4 and older bound every interface.
+        self.check("server.loopback", "serve listens on this machine only, unless --host says otherwise", |s| {
+            let lockfile = s.main()?.lockfile();
+            let lock: Value = serde_json::from_str(&fs::read_to_string(&lockfile).unwrap_or_default()).unwrap_or(Value::Null);
+            let host = lock["host"].as_str().map(str::to_string);
+            let lan = http::lan_address();
+            // Best effort: a firewall can drop this even for a server bound
+            // to every interface, so only an answer proves anything.
+            if let Some(ip) = lan.filter(|ip| http::answers(*ip, http_port)) {
+                return Ok(Found::fail(format!("answers on {ip}:{http_port}, so other machines can reach it")));
+            }
+            Ok(match host {
+                None => Found::fail("the lockfile names no address: this binary binds every interface (0.10.0-rc.4 and older do)"),
+                Some(h) if h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => Found::pass(match lan {
+                    Some(ip) => format!("bound {h}; {ip}:{http_port} doesn't answer"),
+                    None => format!("bound {h}"),
+                }),
+                Some(h) => Found::fail(format!("bound {h}, which isn't loopback")),
+            })
+        });
         self.check("server.models", "/v1/models lists the model once", |s| {
             let (status, reply) = http::get_json(&s.client, &format!("{base}/v1/models"))?;
             let ids: Vec<&str> = reply["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
