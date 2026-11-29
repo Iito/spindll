@@ -13,10 +13,10 @@ cargo build --lib --release --target aarch64-apple-ios-sim   # Simulator
 ```
 
 Apps that link spindll as a static library use its C API instead: the
-`spindll-ffi` crate in `ffi/`, which wraps the `Scorer` (header:
-`ffi/include/spindll.h`). `scripts/build-ios-xcframework.sh` builds it for both
-targets into `SpindllFFI.xcframework`, for iOS 17, with Metal and weight
-repacking off as below (`--metal` turns Metal on).
+`spindll-ffi` crate in `ffi/`, which wraps the `Scorer` and the `Ranker`
+(header: `ffi/include/spindll.h`). `scripts/build-ios-xcframework.sh` builds it
+for both targets into `SpindllFFI.xcframework`, for iOS 17, with Metal and
+weight repacking off as below (`--metal` turns Metal on).
 [SpindllKit](../ios/SpindllKit/README.md) is the Swift package over it.
 
 The MLX bridge is macOS-only for now: with `--features mlx`, a build for any
@@ -71,9 +71,10 @@ on any platform.
 
 - **Memory-mapped.** Embeddings are read in place as the quantized integers
   they are stored as, and the other tensors as 16-bit floats widened when
-  used. A 4.5 MB model copied into arrays took about 9 MB of a keyboard
-  extension's ~76 MB; mapped, it takes about 1.5 MB, most of it the
-  2000-word shortlist.
+  used, so the weights stay in clean file-backed pages that don't count
+  toward a keyboard extension's ~76 MB. What the ranker allocates is the
+  shortlist, `words × (dim + n_feat + 1)` floats (about 0.6 MB for 2000 words
+  with a 64-dim dense model), and its scratch buffers.
 - **Accelerate on Apple targets.** The shortlist path uses BLAS from
   Accelerate. Elsewhere it uses plain loops.
 - **Measured in TsumuKey** (iPhone 16 Pro Max, replacing an equivalent
