@@ -51,6 +51,10 @@ preamble, no summary paragraph, no restating the diff back.
   race in `ensure_loaded` and both allocate a slot" is.
 - Behaviour that contradicts the punchlist item's stated acceptance criteria.
 - A changed code path with no test covering the change.
+- A bug fix or a feature whose behaviour only shows end to end (the store on
+  disk, the server, a real model, a GPU) that lands without a check in
+  `regress/`. A unit test covers the module; the `regress` check covers what
+  the user sees.
 - An MLX-gated path that will not compile, or is not gated, on non-Apple targets.
 - A new dependency (flag it — this repo requires a >7-day age check).
 
