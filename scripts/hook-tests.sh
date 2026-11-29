@@ -11,10 +11,13 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 export CLAUDE_PROJECT_DIR="$PWD"
 
-# Throwaway lockfile so a real push approval is never consumed by the tests.
+# Throwaway lockfile so a real push approval is never consumed by the tests,
+# and no real inbox: the card tests below bring a stub one.
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 export SPINDLL_PUSH_LOCK="$TMP/push.allowed"
+export HIROBA_CONFIG="$TMP/no-inbox.json"
+unset HIROBA_URL HIROBA_TOKEN
 
 HOOK=".claude/hooks/guard-git.py"
 PASS=0
@@ -151,6 +154,144 @@ want 2 "and that consumed it too"        'git -C /tmp/wt push origin HEAD'
 touch "$SPINDLL_PUSH_LOCK"
 want 0 "push in bash -c with approval"   "bash -c 'git push origin HEAD'"
 want 2 "and that consumed it as well"    "bash -c 'git push origin HEAD'"
+
+echo "== an inbox card's Go approves what it names, once =="
+# A stub of the hiroba hub's two read routes, serving decision entries built
+# the way the hub builds them from the cards in $TMP/cards.json.
+cat > "$TMP/inbox.py" <<'PY'
+import hashlib, json, sys
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+def entries():
+    try:
+        cards = json.load(open(sys.argv[1]))
+    except (OSError, ValueError):
+        cards = []
+    for c in cards:
+        sha = hashlib.sha256(c["text"].encode()).hexdigest()
+        text = c["text"] + ("Edited after the click.\n" if c["edited"] else "")
+        card = "decisions/%s.md" % c["id"]
+        yield {"kind": "decision", "id": c["id"], "title": c["id"],
+               "body": "Picked: %s (2026-11-29 14:25).\n\n%s" % (c["picks"], text),
+               "fields": {"sha": sha, "card": card, "picks": c["picks"],
+                          "action": "dismissed" if c["picks"] == "-" else "chose"},
+               "source": {"by": c["by"], "via": "card", "sha": sha, "card": card},
+               "updated_at": (datetime.now(timezone.utc) - timedelta(seconds=c["age"])).isoformat()}
+
+class Inbox(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = unquote(urlparse(self.path).path)
+        if self.headers.get("Authorization") != "Bearer test-token":
+            return self.reply(401, "the inbox refused the token")
+        if path == "/api/ref":
+            return self.reply(200, [{"id": e["id"], "source": e["source"]} for e in entries()])
+        for e in entries():
+            if path == "/api/ref/decision/" + e["id"]:
+                return self.reply(200, e)
+        self.reply(404, "not found")
+
+    def reply(self, code, data):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Inbox)
+open(sys.argv[2], "w").write(str(server.server_address[1]))
+server.serve_forever()
+PY
+python3 "$TMP/inbox.py" "$TMP/cards.json" "$TMP/inbox.port" &
+INBOX=$!
+trap 'kill "$INBOX" 2>/dev/null; rm -rf "$TMP"' EXIT
+for _ in $(seq 50); do [ -s "$TMP/inbox.port" ] && break; sleep 0.1; done
+PORT=$(cat "$TMP/inbox.port")
+printf '{"url": "http://127.0.0.1:%s", "token": "test-token"}' "$PORT" > "$TMP/inbox.json"
+printf '{"url": "http://127.0.0.1:%s", "token": "wrong"}' "$PORT" > "$TMP/wrong-token.json"
+export HIROBA_CONFIG="$TMP/inbox.json"
+
+# cards '<id>|<picks>|<age s>|<by>|<edited 0/1>|<lead lines; ...>|<lines below ## Decision>' ...
+# sets what the inbox holds. Picks "-" stands for Not now, and "~" for the " | "
+# a Go with conditions carries.
+cards() {
+  python3 - "$TMP/cards.json" "$@" <<'PY'
+import json, sys
+out = []
+for spec in sys.argv[2:]:
+    id_, picks, age, by, edited, lead, below = spec.split("|")
+    picks = picks.replace("~", " | ")
+    lines = lambda s: "".join(l.strip() + "\n" for l in s.split(";") if l.strip())
+    text = ("Destination: https://github.com/Iito/spindll\n\n**Go = test card %s.**\n\n%s\n"
+            "## Decision\n\nA test.\n\n%s" % (id_, lines(lead), lines(below)))
+    out.append({"id": id_, "picks": picks, "age": int(age), "by": by, "edited": edited == "1",
+                "text": text})
+json.dump(out, open(sys.argv[1], "w"))
+PY
+}
+
+SHA=$(git rev-parse HEAD)
+S7=${SHA:0:7}
+PUSH="git push origin $SHA:refs/heads/test/cards"
+rm -f "$SPINDLL_PUSH_LOCK"
+
+cards "c1|go|60|user|0|Publish: push $S7 to test/cards|"
+want 0 "push the card names"             "$PUSH"
+want 2 "the same line a second time"     "$PUSH"
+cards "c2|go|60|user|0|Publish: push \`$S7\` to \`test/cards\`.|"
+want 2 "a branch the card doesn't name"  "git push origin $SHA:refs/heads/test/other"
+want 2 "a commit the card doesn't name"  "git push origin 0000000:refs/heads/test/cards"
+want 2 "HEAD, which can't be checked"    'git push origin HEAD:refs/heads/test/cards'
+want 2 "a force push on a push line"     "git push --force origin $SHA:refs/heads/test/cards"
+want 0 "backticks and a full stop"       "$PUSH"
+cards "c3|go|60|user|0|Publish: force-push $S7 to test/cards|"
+want 0 "force-push line"                 "git push --force-with-lease origin $SHA:refs/heads/test/cards"
+cards "c4|-|60|user|0|Publish: push $S7 to test/cards|"
+want 2 "Not now"                         "$PUSH"
+cards "c5|a|60|user|0|Publish: push $S7 to test/cards|"
+want 2 "a pick among options"            "$PUSH"
+cards "c6|go|60|agent|0|Publish: push $S7 to test/cards|"
+want 2 "a click not by the user"         "$PUSH"
+cards "c7|go|60|user|1|Publish: push $S7 to test/cards|"
+want 2 "a card edited after the click"   "$PUSH"
+cards "c8|go|90000|user|0|Publish: push $S7 to test/cards|"
+want 2 "a click over a day old"          "$PUSH"
+cards "c9|go|60|user|0||Publish: push $S7 to test/cards"
+want 2 "a line below the lead"           "$PUSH"
+cards "c10|go|60|user|0|Publish: push $S7 to main|"
+want 2 "main, even with a card"          "git push origin $SHA:refs/heads/main"
+cards "c11|go~after CI|60|user|0|Publish: push $S7 to test/cards|"
+want 0 "a Go with conditions"            "$PUSH"
+
+cards "c12|go|60|user|0|Publish: push tag v0.0.0-cards at $S7;Publish: delete branch test/gone;Publish: open PR test/cards into next;Publish: merge PR #131;Publish: release v0.0.0-cards|"
+want 0 "a tag"                           "git push origin $SHA:refs/tags/v0.0.0-cards"
+want 0 "a branch deletion"               'git push origin --delete test/gone'
+want 2 "a PR into a base not named"      'gh pr create --base main --head test/cards --fill'
+want 2 "a PR without --base and --head"  'gh pr create --fill'
+want 0 "the PR the card names"           'gh pr create --base next --head test/cards --fill'
+want 0 "a merge by number"               'gh pr merge 131 --squash'
+want 0 "a release"                       'gh release create v0.0.0-cards --notes x'
+
+cards "c13|go|60|user|0|Publish: push $S7 to test/two|"
+want 2 "two publishes, one approved"     "git push origin $SHA:refs/heads/test/two && gh pr create --base next --head test/two --fill"
+want 0 "which spent nothing"             "git push origin $SHA:refs/heads/test/two"
+cards "c14|go|60|user|0|Publish: push $S7 to test/three|"
+touch "$SPINDLL_PUSH_LOCK"
+want 0 "the lockfile covers the other"   "git push origin $SHA:refs/heads/test/three && gh pr create --base next --head test/three --fill"
+want 2 "and is gone after"               'gh pr create --base next --head test/three --fill'
+
+cards "c15|go|60|user|0|Publish: push $S7 to test/cards|"
+HIROBA_CONFIG="$TMP/wrong-token.json" want 2 "a token the inbox refuses" "$PUSH"
+kill "$INBOX" 2>/dev/null
+wait "$INBOX" 2>/dev/null
+want 2 "the inbox down"                  "$PUSH"
+touch "$SPINDLL_PUSH_LOCK"
+want 0 "the lockfile while it's down"    "$PUSH"
 
 echo
 printf 'hook-tests: %d passed, %d failed\n' "$PASS" "$FAIL"

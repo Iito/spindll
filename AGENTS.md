@@ -43,9 +43,12 @@ These are enforced by `.claude/hooks/guard-git.py`, not by your memory. The hook
 denies the call and tells you why; `scripts/hook-tests.sh` proves it still works.
 
 - **Never push, open or merge a PR, or cut a release without the user's
-  approval, each time.** Approval is a lockfile the user touches by hand
-  (`~/.local/state/spindll-harness/push.allowed`); one touch authorises one
-  publish and the hook consumes it.
+  approval, each time.** Approval is the user's Go on an inbox card that names
+  each publish in its lead, one `Publish:` line apiece (`Publish: push <sha> to
+  <branch>`; a refusal from the hook prints the exact line). The hook reads the
+  click back from the hub and lets each line through once, within 24 hours.
+  If the hub is down, the user can touch
+  `~/.local/state/spindll-harness/push.allowed` instead: one touch, one publish.
 - **Never `--no-verify`.** The pre-commit hook enforces this repo's commit
   identity.
 - **Never amend a pushed commit. Never force-push main or next.**
