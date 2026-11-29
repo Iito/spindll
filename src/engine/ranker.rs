@@ -816,8 +816,8 @@ fn halves_to_f32(src: &[u8], out: &mut [f32]) {
         }
     }
     #[cfg(not(all(target_vendor = "apple", target_endian = "little")))]
-    for (value, half) in out.iter_mut().zip(src.chunks_exact(2)) {
-        *value = half_to_f32(u16::from_le_bytes([half[0], half[1]]));
+    for (value, half) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+        *value = half_to_f32(u16::from_le_bytes(*half));
     }
 }
 
