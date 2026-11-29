@@ -150,8 +150,8 @@ int32_t spindll_ranker_info(const SpindllRanker *ranker, SpindllRankerInfo *info
 
 /// Makes `count` tokens (at least one; the last ctx_len are read) the
 /// context for later calls. Bit l of `languages` enables language l. `heads`
-/// is the number of attention heads, which the file doesn't record.
-/// Returns 0, or -1.
+/// is the number of attention heads, which the file doesn't record; it must
+/// divide dim. Returns 0, or -1.
 int32_t spindll_ranker_set_context(SpindllRanker *ranker, const uint32_t *ids, const uint32_t *offsets,
                                    int32_t count, uint32_t languages, int32_t heads);
 

@@ -73,7 +73,7 @@ public final class Ranker: @unchecked Sendable {
     /// Makes `tokens` (at least one; the last `info.contextLength` are read)
     /// the context for later calls. Bit `l` of `languages` enables language
     /// `l`. `heads` is the number of attention heads, which the file doesn't
-    /// record.
+    /// record; it must divide `info.dimension`.
     public func setContext(_ tokens: [[UInt32]], languages: UInt32, heads: Int) throws {
         let (ids, offsets) = Self.flatten(tokens)
         guard spindll_ranker_set_context(handle, ids, offsets, Int32(tokens.count), languages, Int32(heads)) == 0

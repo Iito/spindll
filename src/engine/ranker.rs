@@ -452,14 +452,16 @@ impl Ranker {
     /// Runs the transformer over the context tokens (n-gram ids as in
     /// [`Ranker::score`]; the last `ctx_len` are used) and picks the expert.
     /// Bit `l` of `languages` says language `l` is enabled. `heads` is the
-    /// number of attention heads, which the file doesn't record.
+    /// number of attention heads, which the file doesn't record; it must
+    /// divide `dim`.
     pub fn set_context(&mut self, ids: &[u32], offsets: &[u32], languages: u32, heads: usize) -> anyhow::Result<()> {
         let Self { model, scratch, .. } = self;
         let (info, t) = (&model.info, &model.tensors);
         let (d, ctx) = (info.dim, info.ctx_len);
         let tokens = Words::new(ids, offsets, info.buckets)?;
         ensure!(tokens.len() > 0, "the context has no tokens");
-        ensure!((1..=d).contains(&heads), "heads must be between 1 and {d}");
+        // Each head reads dim / heads values, as in the trainer's view(..., D // h).
+        ensure!((1..=d).contains(&heads) && d % heads == 0, "heads must divide the model's dim, {d}");
         let used = tokens.len().min(ctx);
         let (first, pad) = (tokens.len() - used, ctx - used);
 
@@ -1322,6 +1324,17 @@ mod tests {
         }
         // Without a shared head, its size doesn't matter.
         Ranker::load(zeros(Shape { hidden: 0, shared: false, ..SMALL }).write().path()).unwrap();
+    }
+
+    #[test]
+    fn heads_must_divide_the_dim() {
+        let file = zeros(SMALL).write();
+        let mut ranker = Ranker::load(file.path()).unwrap();
+        for heads in [1, 2, 4] {
+            ranker.set_context(&[0], &[0, 1], 0, heads).unwrap();
+        }
+        let error = ranker.set_context(&[0], &[0, 1], 0, 3).err().unwrap();
+        assert!(format!("{error:#}").contains("heads must divide"), "{error:#}");
     }
 
     #[test]
