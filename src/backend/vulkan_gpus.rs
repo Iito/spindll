@@ -75,12 +75,13 @@ pub(crate) fn describe(gpus: &[VulkanGpu], value: &str) -> String {
             .filter(|g| g.kind == kind)
             .map(|g| g.name.as_str())
             .collect::<Vec<_>>()
-            .join(", ")
     };
+    let hidden = names(GpuKind::Integrated);
+    let noun = if hidden.len() == 1 { "GPU" } else { "GPUs" };
     format!(
-        "Vulkan: using {} and hiding the integrated {} ({VISIBLE_DEVICES}={value}; set it yourself to choose other devices)",
-        names(GpuKind::Discrete),
-        names(GpuKind::Integrated),
+        "Vulkan: using {} and hiding the integrated {noun} {} ({VISIBLE_DEVICES}={value}; set it yourself to choose other devices)",
+        names(GpuKind::Discrete).join(", "),
+        hidden.join(", "),
     )
 }
 
@@ -131,9 +132,8 @@ mod loader {
     }
 
     /// `VkPhysicalDeviceProperties` through the device name. `rest` stands in
-    /// for the pipeline-cache UUID, the limits and the sparse properties
-    /// (548 bytes with padding on 64-bit targets), with room to spare, so the
-    /// driver's write always stays inside the struct.
+    /// for the pipeline-cache UUID, the limits and the sparse properties, with
+    /// room to spare, so the driver's write always stays inside the struct.
     #[repr(C)]
     struct VkPhysicalDeviceProperties {
         api_version: u32,
@@ -144,6 +144,10 @@ mod loader {
         device_name: [c_char; 256],
         rest: [u64; 128],
     }
+
+    /// The real `VkPhysicalDeviceProperties` is 824 bytes on 64-bit targets
+    /// (`VkPhysicalDeviceLimits` alone is 504). Ours must be at least that.
+    const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceProperties>() >= 824);
 
     unsafe extern "system" {
         fn vkCreateInstance(
@@ -295,7 +299,16 @@ mod tests {
         ];
         assert_eq!(
             describe(&gpus, "1"),
-            "Vulkan: using NVIDIA GeForce RTX 3080 and hiding the integrated Intel(R) UHD Graphics 770 (GGML_VK_VISIBLE_DEVICES=1; set it yourself to choose other devices)"
+            "Vulkan: using NVIDIA GeForce RTX 3080 and hiding the integrated GPU Intel(R) UHD Graphics 770 (GGML_VK_VISIBLE_DEVICES=1; set it yourself to choose other devices)"
+        );
+        let two = [
+            gpu("AMD Radeon(TM) Graphics", GpuKind::Integrated),
+            gpu("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            gpu("Intel(R) UHD Graphics 770", GpuKind::Integrated),
+        ];
+        assert_eq!(
+            describe(&two, "1"),
+            "Vulkan: using NVIDIA GeForce RTX 4090 and hiding the integrated GPUs AMD Radeon(TM) Graphics, Intel(R) UHD Graphics 770 (GGML_VK_VISIBLE_DEVICES=1; set it yourself to choose other devices)"
         );
     }
 }
