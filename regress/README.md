@@ -57,7 +57,7 @@ failed.
 | `store` | pull from HuggingFace; `list`; a re-pull repairs a broken entry; pull, run and `rm` an Ollama model; `import --from-hf` |
 | `run` | a one-shot run answers correctly; the model runs on the expected device with every layer on the GPU; generation speed |
 | `vision` | pull a vision model and its projector; it names the colour in an image; `--quant` matches a quant whatever its case; `rm` refuses a name that matches two quants; `list` gives each quant a name `rm` accepts; removing one quant leaves vision working for the other |
-| `server` | `serve` answers `/health` and writes its lockfile; it listens on this machine only unless `--host` says otherwise; `/v1/models` lists the model once; `/v1/chat/completions`, plain and streamed; a reply cut at `max_tokens` reports `length` and counts every token; `/v1/messages`; `/v1/responses`; `/models/{id}/unload` and `/load` swap the model out and back; the server stops cleanly on SIGTERM and removes its lockfile |
+| `server` | `serve` answers `/health` and writes its lockfile; it listens on this machine only unless `--host` says otherwise, and answers only pages and host names on this machine; `/v1/models` lists the model once; `/v1/chat/completions`, plain and streamed; a reply cut at `max_tokens` reports `length` and counts every token; `/v1/messages`; `/v1/responses`; `/models/{id}/unload` and `/load` swap the model out and back; the server stops cleanly on SIGTERM and removes its lockfile |
 | `mlx` | the same, for an MLX model, plus a prompt-cache hit giving the same reply as a cold run (`mac-mlx` only) |
 | `cleanup` | `rm` deletes the store entry and keeps the HuggingFace download |
 
