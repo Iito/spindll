@@ -38,6 +38,13 @@ fn is_mlx_repo_file(name: &str) -> bool {
         || name.ends_with(".jinja")
 }
 
+/// Whether `--quant <quant>` names `filename`. Repos spell quants in either
+/// case (`qwen2.5-0.5b-instruct-q4_k_m.gguf`, `SmolVLM-256M-Instruct-Q8_0.gguf`),
+/// and `list` always prints them lowercase, so the match ignores case.
+fn quant_matches(filename: &str, quant: &str) -> bool {
+    filename.to_lowercase().contains(&quant.to_lowercase())
+}
+
 /// Extract a quant tag from a GGUF filename, e.g.
 ///   "qwen2.5-3b-instruct-q4_k_m.gguf" -> Some("q4_k_m")
 ///   "qwen2.5-3b-instruct-fp16-00001-of-00002.gguf" -> Some("fp16")
@@ -140,7 +147,7 @@ pub fn download_hf_auto(
         let target = if let Some(q) = quant {
             gguf_files
                 .iter()
-                .find(|s| s.rfilename.contains(q))
+                .find(|s| quant_matches(&s.rfilename, q))
                 .ok_or_else(|| anyhow::anyhow!("no file matching '{q}' in {repo_id}"))?
         } else {
             // No quant specified — pick the lowest-ranked variant. Stable: ties
@@ -344,6 +351,15 @@ pub fn validate_gguf(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quant_matches_whatever_the_case() {
+        // `list` prints q8_0 for this file, and that is what users type.
+        assert!(quant_matches("SmolVLM-256M-Instruct-Q8_0.gguf", "q8_0"));
+        assert!(quant_matches("SmolVLM-256M-Instruct-Q8_0.gguf", "Q8_0"));
+        assert!(quant_matches("qwen2.5-0.5b-instruct-q4_k_m.gguf", "Q4_K_M"));
+        assert!(!quant_matches("qwen2.5-0.5b-instruct-q4_k_m.gguf", "q8_0"));
+    }
 
     #[test]
     fn q4_k_m_beats_fp16_and_q8() {
