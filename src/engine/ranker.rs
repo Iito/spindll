@@ -503,7 +503,14 @@ impl Ranker {
             }
             h[j] += s;
         }
+        // Only a NaN or infinite weight in the file gets here.
+        if let Some(v) = h.iter().find(|v| !v.is_finite()) {
+            bail!("the context vector holds {v}; is the ranker file corrupt?");
+        }
 
+        // Picked afresh each time, so a context scores the same whatever came
+        // before it.
+        let mut expert = 0;
         if info.experts > 0 {
             let (router_w, router_b) = (model.f32s(t.router_w), model.f32s(t.router_b));
             let mut best = f32::NEG_INFINITY;
@@ -512,12 +519,14 @@ impl Ranker {
                 for j in 0..d {
                     s += router_w[e * d + j] * h[j];
                 }
+                ensure!(s.is_finite(), "the router scores expert {e} {s}; is the ranker file corrupt?");
                 if s > best {
                     best = s;
-                    self.expert = e;
+                    expert = e;
                 }
             }
         }
+        self.expert = expert;
         self.h = h;
         Ok(())
     }
@@ -1351,6 +1360,41 @@ mod tests {
         let error = Ranker::load(zeros(partial).write().path()).err().unwrap();
         assert!(format!("{error:#}").contains("whole groups of 4"), "{error:#}");
         Ranker::load(zeros(Shape { buckets: 2, ..partial }).write().path()).unwrap();
+    }
+
+    /// Byte offset of a tensor in a test file, as `Model::load` lays it out.
+    fn offset(f: &FileBuilder, tensor: fn(&Tensors) -> F16s) -> usize {
+        tensor(&Ranker::load(f.write().path()).unwrap().model.tensors).at
+    }
+
+    #[test]
+    fn a_context_the_model_cant_score_is_an_error() {
+        // With every other weight zero, h is zero, and router bias [0, 1]
+        // picks expert 1 for every context.
+        let mut f = zeros(SMALL);
+        let router_b = offset(&f, |t| t.router_b);
+        f.bytes[router_b + 2..router_b + 4].copy_from_slice(&half(1.0));
+        let mut ranker = Ranker::load(f.write().path()).unwrap();
+        ranker.set_context(&[0], &[0, 1], 0, 1).unwrap();
+        assert_eq!(ranker.expert(), 1);
+
+        // A NaN scale for bucket 1: a context reading it gets a NaN h.
+        let mut nan_scale = FileBuilder { bytes: f.bytes.clone() };
+        let scale = offset(&nan_scale, |t| t.emb_scale) + 2;
+        nan_scale.bytes[scale..scale + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        let mut ranker = Ranker::load(nan_scale.write().path()).unwrap();
+        ranker.set_context(&[0], &[0, 1], 0, 1).unwrap();
+        let error = ranker.set_context(&[1], &[0, 1], 0, 1).err().unwrap();
+        assert!(format!("{error:#}").contains("context vector holds NaN"), "{error:#}");
+        assert_eq!(ranker.expert(), 1, "a failed call leaves the last context");
+
+        // A -inf router weight times h's zero: NaN for expert 0.
+        let mut inf_router = FileBuilder { bytes: f.bytes.clone() };
+        let router_w = offset(&inf_router, |t| t.router_w);
+        inf_router.bytes[router_w..router_w + 2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        let mut ranker = Ranker::load(inf_router.write().path()).unwrap();
+        let error = ranker.set_context(&[0], &[0, 1], 0, 1).err().unwrap();
+        assert!(format!("{error:#}").contains("router scores expert 0 NaN"), "{error:#}");
     }
 
     #[test]
