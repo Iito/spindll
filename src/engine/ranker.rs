@@ -205,6 +205,8 @@ impl Model {
         let mut layout = Layout { at: 4 + fields * 4 };
         let emb_scale = layout.f16s(&[info.buckets])?;
         let values = product(&[info.buckets, d])?;
+        // export.py packs whole groups of four, so a partial group means a bad header.
+        ensure!(emb_bits == 8 || values % 4 == 0, "a 6-bit embedding holds whole groups of 4 values, not {values}");
         let emb = layout.bytes(if emb_bits == 8 { values } else { values / 4 * 3 })?;
         let pos = layout.f16s(&[info.ctx_len, d])?;
         let lang_w = layout.f16s(&[d, info.n_lang])?;
@@ -311,12 +313,9 @@ impl Model {
         if self.emb_bits == 8 {
             return f32::from(data[self.tensors.emb + i] as i8);
         }
-        // Four 6-bit values in three bytes, each offset by 32.
-        let group = i / 4;
-        if group >= self.info.buckets * self.info.dim / 4 {
-            return 0.0;
-        }
-        let at = self.tensors.emb + group * 3;
+        // Four 6-bit values in three bytes, each offset by 32. The load
+        // checked that every group is whole.
+        let at = self.tensors.emb + i / 4 * 3;
         let packed = u32::from(data[at]) | u32::from(data[at + 1]) << 8 | u32::from(data[at + 2]) << 16;
         ((packed >> (6 * (i % 4))) & 63) as f32 - 32.0
     }
@@ -1324,6 +1323,15 @@ mod tests {
         }
         // Without a shared head, its size doesn't matter.
         Ranker::load(zeros(Shape { hidden: 0, shared: false, ..SMALL }).write().path()).unwrap();
+    }
+
+    #[test]
+    fn a_6_bit_embedding_must_be_whole_groups_of_four() {
+        // 3 buckets of 2 dims: one group of four and two values left over.
+        let partial = Shape { buckets: 3, dim: 2, bits: 6, ..SMALL };
+        let error = Ranker::load(zeros(partial).write().path()).err().unwrap();
+        assert!(format!("{error:#}").contains("whole groups of 4"), "{error:#}");
+        Ranker::load(zeros(Shape { buckets: 2, ..partial }).write().path()).unwrap();
     }
 
     #[test]
