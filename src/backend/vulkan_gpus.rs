@@ -99,8 +99,35 @@ pub(crate) unsafe fn hide_integrated_gpus() -> Option<String> {
     let gpus = loader::list_gpus()?;
     let value = discrete_only(&gpus)?;
     // SAFETY: the caller guarantees nothing else reads the environment now.
-    unsafe { std::env::set_var(VISIBLE_DEVICES, &value) };
+    unsafe { set_env_for_c(VISIBLE_DEVICES, &value) };
     Some(describe(&gpus, &value))
+}
+
+/// Set an environment variable where C code's `getenv` sees it. On Windows,
+/// `std::env::set_var` only updates the Win32 environment, while the C runtime
+/// that ggml-vulkan reads keeps its own copy, so the variable never reached
+/// it. `_putenv_s` updates both.
+///
+/// # Safety
+///
+/// As for `std::env::set_var`: nothing else may read the environment now.
+#[cfg(all(feature = "vulkan", any(target_os = "windows", target_os = "linux")))]
+unsafe fn set_env_for_c(name: &str, value: &str) {
+    #[cfg(windows)]
+    {
+        use std::ffi::{CString, c_char};
+        unsafe extern "C" {
+            fn _putenv_s(name: *const c_char, value: *const c_char) -> i32;
+        }
+        if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) {
+            // SAFETY: both strings are NUL-terminated and outlive the call.
+            if unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) } == 0 {
+                return;
+            }
+        }
+    }
+    // SAFETY: the caller's guarantee, passed on.
+    unsafe { std::env::set_var(name, value) };
 }
 
 /// Just enough of the Vulkan 1.0 API to list the physical devices and their
