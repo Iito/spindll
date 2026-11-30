@@ -207,12 +207,14 @@ impl Suite {
         fs::read_to_string(self.hub_dir(repo).join("refs").join("main")).ok().map(|s| s.trim().to_string())
     }
 
-    /// `file` where the HuggingFace cache holds it. Canonicalizing the store
-    /// entry finds that only through a symlink: on Windows the entry is a hard
-    /// link, which canonicalizes to itself.
+    /// `file`'s data in the HuggingFace cache: the blob the snapshot links to,
+    /// or the snapshot's own file where the cache holds no links. Not the store
+    /// entry canonicalized: on Windows that's a hard link, which canonicalizes
+    /// to itself. Not the snapshot's link either: `store.import` hard-links this
+    /// into a private cache, where a link's relative target leads nowhere.
     fn cached_file(&self, repo: &str, file: &str) -> Option<PathBuf> {
         let path = self.hub_dir(repo).join("snapshots").join(self.revision(repo)?).join(file);
-        path.is_file().then_some(path)
+        fs::canonicalize(path).ok().filter(|p| p.is_file())
     }
 
     fn store(&mut self) {
