@@ -72,8 +72,8 @@ pub struct Suite {
     client: Client,
     pub checks: Vec<Check>,
     main: Option<Sandbox>,
-    /// The HF blob the text model's store entry resolves to, to show `rm`
-    /// leaves the cache alone.
+    /// The text model's file in the HuggingFace cache, to show `rm` leaves
+    /// the cache alone.
     text_blob: Option<PathBuf>,
     text_pulled: bool,
 }
@@ -188,7 +188,7 @@ impl Suite {
         if let Err(why) = opens_as_gguf(&entry) {
             return Ok(Found::fail(why).logs(ran.logs()));
         }
-        self.text_blob = fs::canonicalize(&entry).ok();
+        self.text_blob = self.cached_file(t.repo, t.file);
         let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
         let revision = self.revision(t.repo);
         let mut detail = format!("{} ({}), {:.0} MB, {}", t.repo, t.quant, size as f64 / 1e6, link_kind(&entry));
@@ -198,10 +198,21 @@ impl Suite {
         Ok(Found::pass(detail).logs(ran.logs()))
     }
 
+    fn hub_dir(&self, repo: &str) -> PathBuf {
+        self.settings.hf_home.join("hub").join(format!("models--{}", repo.replace('/', "--")))
+    }
+
     /// The revision the HuggingFace cache holds for `repo`.
     fn revision(&self, repo: &str) -> Option<String> {
-        let dir = self.settings.hf_home.join("hub").join(format!("models--{}", repo.replace('/', "--")));
-        fs::read_to_string(dir.join("refs").join("main")).ok().map(|s| s.trim().to_string())
+        fs::read_to_string(self.hub_dir(repo).join("refs").join("main")).ok().map(|s| s.trim().to_string())
+    }
+
+    /// `file` where the HuggingFace cache holds it. Canonicalizing the store
+    /// entry finds that only through a symlink: on Windows the entry is a hard
+    /// link, which canonicalizes to itself.
+    fn cached_file(&self, repo: &str, file: &str) -> Option<PathBuf> {
+        let path = self.hub_dir(repo).join("snapshots").join(self.revision(repo)?).join(file);
+        path.is_file().then_some(path)
     }
 
     fn store(&mut self) {
