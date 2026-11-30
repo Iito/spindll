@@ -232,29 +232,48 @@ impl Suite {
             }
             .logs(ran.logs()))
         });
-        self.check("store.repair", "a re-pull repairs a broken store entry", |s| s.repair());
+        let mut broken = None;
+        self.check("store.repair", "a re-pull repairs a broken store entry", |s| s.repair(&mut broken));
+        if let Some(broken) = &broken {
+            let t = &profile::TEXT;
+            let pull = format!("spindll pull {} --gguf --quant {}", t.repo, t.quant);
+            self.check("store.repair-hint", "a broken entry's error names the commands that fix it", |_| {
+                Ok(verdict(names_the_fix(broken.run.ok(), &broken.run.text(), &pull), broken.run.logs()))
+            });
+            let name = format!("{} ({})", t.repo, t.quant);
+            self.check("store.list-missing", "list marks a model whose files are gone", |_| {
+                Ok(verdict(marks_missing(&broken.list.stdout, &broken.list.stderr, &name), broken.list.logs()))
+            });
+        }
         self.check("store.ollama", "pull and run a model from Ollama", |s| s.ollama());
         self.check("store.import", "import --from-hf finds a cached model", |s| s.import());
     }
 
-    fn repair(&mut self) -> Result<Found> {
+    /// Leaves in `broken` what `run` and `list` said about the broken entry,
+    /// for the checks after this one.
+    fn repair(&mut self, broken: &mut Option<Broken>) -> Result<Found> {
         let entry = self.text_entry()?;
         let t = &profile::TEXT;
         // Break it the way a failed Windows pull did in 0.10.0-rc.2: a link to
         // nothing. Windows, where that needs a privilege, gets no file at all.
+        // Only the store's own link goes, never the file in the cache.
         fs::remove_file(&entry)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(entry.with_file_name("gone.gguf"), &entry)?;
-        let broken = self.run_main("run-broken", &["run", t.repo, profile::CAPITAL_PROMPT, "--max-tokens", "4"], RUN_LIMIT)?;
-        let mut logs = broken.logs();
+        let run = self.run_main("run-broken", &["run", t.repo, profile::CAPITAL_PROMPT, "--max-tokens", "4"], RUN_LIMIT)?;
+        let list = self.run_main("list-broken", &["list"], QUICK_LIMIT)?;
         let repulled = self.run_main("repull-text", &["pull", t.repo, "--gguf", "--quant", t.quant], PULL_LIMIT)?;
+        let mut logs = run.logs();
+        logs.extend(list.logs());
         logs.extend(repulled.logs());
-        if broken.ok() {
+        let (ran_ok, said, failure) = (run.ok(), run.text().to_lowercase(), run.failure());
+        *broken = Some(Broken { run, list });
+        if ran_ok {
             return Ok(Found::fail("a run on the broken entry succeeded").logs(logs));
         }
-        let said = broken.text().to_lowercase();
-        if !said.contains("missing") && !said.contains("not found") {
-            return Ok(Found::fail(format!("the broken entry failed without saying why: {}", broken.failure())).logs(logs));
+        // rc.5 and earlier said the file was "missing"; later ones say the files "are gone".
+        if !["missing", "not found", "are gone"].iter().any(|w| said.contains(w)) {
+            return Ok(Found::fail(format!("the broken entry failed without saying why: {failure}")).logs(logs));
         }
         if !repulled.ok() {
             return Ok(Found::fail(format!("the re-pull failed: {}", repulled.failure())).logs(logs));
@@ -716,6 +735,65 @@ impl Suite {
         });
         self.chat_checks("mlx", &base, model, &logs);
         server.stop();
+
+        let mut broken = None;
+        self.check("mlx.repair", "a re-pull repairs an MLX model whose files are gone", |s| s.mlx_repair(&mut broken));
+        if let Some(broken) = &broken {
+            let pull = format!("spindll pull {model} --mlx");
+            self.check("mlx.repair-hint", "an MLX model whose files are gone says what fixes it, in run and list", |_| {
+                let mut logs = broken.run.logs();
+                logs.extend(broken.list.logs());
+                Ok(verdict(
+                    names_the_fix(broken.run.ok(), &broken.run.text(), &pull)
+                        .and_then(|_| marks_missing(&broken.list.stdout, &broken.list.stderr, model))
+                        .map(|_| format!("run names `{pull}` and `spindll rm`, and list marks it missing")),
+                    logs,
+                ))
+            });
+        }
+    }
+
+    /// Leaves in `broken` what `run` and `list` said about the broken model.
+    fn mlx_repair(&mut self, broken: &mut Option<Broken>) -> Result<Found> {
+        let model = profile::MLX_TEXT;
+        let dir = model.split('/').fold(self.main()?.store().join("models"), |p, part| p.join(part));
+        // Leave every link pointing at nothing, as emptying the HuggingFace
+        // cache does. Only the store's links change: the cache keeps its files.
+        let mut links = 0;
+        for item in fs::read_dir(&dir)? {
+            let path = item?.path();
+            if !fs::symlink_metadata(&path)?.file_type().is_symlink() {
+                continue;
+            }
+            fs::remove_file(&path)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.join(".gone").join(path.file_name().unwrap_or_default()), &path)?;
+            links += 1;
+        }
+        if links == 0 {
+            return Ok(Found::skip(format!("{} holds no links to break", dir.display())));
+        }
+        let run = self.run_main("run-mlx-broken", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", "4"], RUN_LIMIT)?;
+        let list = self.run_main("list-mlx-broken", &["list"], QUICK_LIMIT)?;
+        let repulled = self.run_main("repull-mlx", &["pull", model, "--mlx"], PULL_LIMIT)?;
+        let answer = self.run_main("run-mlx-repaired", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", "16"], RUN_LIMIT)?;
+        let mut logs = run.logs();
+        logs.extend(list.logs());
+        logs.extend(repulled.logs());
+        let ran_ok = run.ok();
+        *broken = Some(Broken { run, list });
+        if ran_ok {
+            return Ok(Found::fail("a run on the broken model succeeded").logs(logs));
+        }
+        if !repulled.ok() {
+            return Ok(Found::fail(format!("the re-pull failed: {}", repulled.failure())).logs(logs));
+        }
+        let answered = expect_answer(&answer, profile::CAPITAL_ANSWER);
+        Ok(if answered.outcome == Outcome::Pass {
+            Found::pass(format!("with {links} links left dangling the run failed, and `pull --mlx` fixed it")).logs(logs).logs(answer.logs())
+        } else {
+            answered.logs(logs)
+        })
     }
 
     // ---- cleanup -----------------------------------------------------------
@@ -742,6 +820,51 @@ impl Suite {
             }
             .logs(rm.logs()))
         });
+    }
+}
+
+/// What `run` and `list` said about a model whose files were gone, kept for
+/// the checks that read it after the re-pull has fixed the model.
+struct Broken {
+    run: Ran,
+    list: Ran,
+}
+
+fn verdict(result: std::result::Result<String, String>, logs: Vec<PathBuf>) -> Found {
+    match result {
+        Ok(detail) => Found::pass(detail),
+        Err(why) => Found::fail(why),
+    }
+    .logs(logs)
+}
+
+/// `Ok` when a failed command's output names both fixes: `pull`, the exact
+/// command that downloads the files again, and a `spindll rm`.
+fn names_the_fix(succeeded: bool, said: &str, pull: &str) -> std::result::Result<String, String> {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let quoted = lines.iter().rfind(|l| l.to_lowercase().contains("error")).or(lines.last()).map_or("", |l| l);
+    let quoted: String = quoted.chars().take(300).collect();
+    if succeeded {
+        Err("the command succeeded".into())
+    } else if !said.contains(pull) {
+        Err(format!("no `{pull}` in: {quoted}"))
+    } else if !said.contains("spindll rm ") {
+        Err(format!("no `spindll rm` in: {quoted}"))
+    } else {
+        Ok(format!("it names `{pull}` and `spindll rm`"))
+    }
+}
+
+/// `Ok` when `spindll list` shows `name` with "missing" for its size and says
+/// on stderr what to do about it.
+fn marks_missing(stdout: &str, stderr: &str, name: &str) -> std::result::Result<String, String> {
+    match stdout.lines().find(|l| l.split("  ").next().map(str::trim) == Some(name)) {
+        None => Err(format!("{name} isn't listed")),
+        Some(row) if !row.split_whitespace().any(|w| w == "missing") => {
+            Err(format!("listed as if nothing had happened: {}", row.trim_end()))
+        }
+        Some(_) if !stderr.contains("spindll rm") => Err("marked missing, with no line saying what to do".into()),
+        Some(_) => Ok(format!("{name} marked missing, with the fix on stderr")),
     }
 }
 
@@ -867,4 +990,40 @@ fn check_clip(ran: &Ran, device: Device) -> Option<Found> {
 fn short(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > 60 { flat.chars().take(57).collect::<String>() + "..." } else { flat }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = "\
+MODEL                                      FMT         SIZE  ARCH     DESCRIPTION
+--------------------------------------------------------------------------------
+Qwen/Qwen2.5-0.5B-Instruct-GGUF (q4_k_m)   gguf     missing  qwen2    Qwen2.5 0.5B Instruct
+smollm:135m                                gguf     91.7 MB  llama    SmolLM 135M
+";
+
+    #[test]
+    fn reads_a_missing_mark_and_its_hint() {
+        let qwen = "Qwen/Qwen2.5-0.5B-Instruct-GGUF (q4_k_m)";
+        let hint = "\nmissing: the files are gone. `spindll run <name>` prints the command that \
+                    downloads them again; `spindll rm <name>` drops the model.\n";
+        assert!(marks_missing(LIST, hint, qwen).is_ok());
+        assert!(marks_missing(LIST, "", qwen).unwrap_err().contains("no line saying what to do"));
+        assert!(marks_missing(LIST, hint, "smollm:135m").unwrap_err().contains("as if nothing had happened"));
+        assert!(marks_missing(LIST, hint, "other:1b").unwrap_err().contains("isn't listed"));
+    }
+
+    #[test]
+    fn wants_both_fixes_named() {
+        let pull = "spindll pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --gguf --quant q4_k_m";
+        let said = format!(
+            "Error: the files for Qwen/Qwen2.5-0.5B-Instruct-GGUF (q4_k_m) are gone (/x): run `{pull}` to download \
+             them again, or `spindll rm \"Qwen/Qwen2.5-0.5B-Instruct-GGUF (q4_k_m)\"` to drop the model"
+        );
+        assert!(names_the_fix(false, &said, pull).is_ok());
+        assert_eq!(names_the_fix(true, &said, pull).unwrap_err(), "the command succeeded");
+        let rc5 = "Error: model file missing: /x/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+        assert!(names_the_fix(false, rc5, pull).unwrap_err().contains("model file missing"));
+    }
 }
