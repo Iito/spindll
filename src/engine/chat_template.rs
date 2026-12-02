@@ -60,9 +60,20 @@ pub(crate) fn render(
         .get_template("chat")
         .map_err(|e| anyhow::anyhow!("chat template unavailable: {e}"))?;
 
+    // A template that only loops over typed parts renders a plain-string
+    // message as nothing, so give it parts. A multimodal turn's image marker
+    // is part of its text already, so it survives as a text part, the way
+    // llama-server passes images to such templates.
+    let typed = needs_typed_content(&tmpl, bos_token, eos_token);
     let msgs: Vec<serde_json::Value> = messages
         .iter()
-        .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
+        .map(|(role, content)| {
+            if typed {
+                serde_json::json!({ "role": role, "content": [{ "type": "text", "text": content }] })
+            } else {
+                serde_json::json!({ "role": role, "content": content })
+            }
+        })
         .collect();
 
     // `tools` (the OpenAI `[{type, function}]` array) is exposed only when
@@ -78,6 +89,27 @@ pub(crate) fn render(
         eos_token => eos_token,
     })
     .map_err(|e| anyhow::anyhow!("chat template render failed: {}", render_error_chain(&e)))
+}
+
+/// Whether the template drops a message whose content is a plain string but
+/// renders the same text given as a typed part. ggml-org's SmolVLM GGUF, for
+/// one, only loops over `message['content']` as parts, so a string renders as
+/// nothing: the text and any image marker vanish.
+fn needs_typed_content(tmpl: &minijinja::Template<'_, '_>, bos_token: &str, eos_token: &str) -> bool {
+    const PROBE: &str = "spindllprobe7c1e";
+    let renders_probe = |content: serde_json::Value| {
+        let msgs = [serde_json::json!({ "role": "user", "content": content })];
+        tmpl.render(context! {
+            messages => Value::from_serialize(&msgs),
+            tools => Value::UNDEFINED,
+            add_generation_prompt => false,
+            bos_token => bos_token,
+            eos_token => eos_token,
+        })
+        .is_ok_and(|out| out.contains(PROBE))
+    };
+    !renders_probe(serde_json::json!(PROBE))
+        && renders_probe(serde_json::json!([{ "type": "text", "text": PROBE }]))
 }
 
 /// Jinja `raise_exception(msg)` — templates call it to reject inputs they can't
@@ -112,6 +144,47 @@ mod tests {
             .iter()
             .map(|(r, c)| (r.to_string(), c.to_string()))
             .collect()
+    }
+
+    /// The chat template in ggml-org/SmolVLM-256M-Instruct-GGUF, as shipped:
+    /// it only loops over `message['content']` as typed parts.
+    const SMOLVLM_GGUF: &str = "<|im_start|>{% for message in messages %}{{message['role'] | capitalize}}{% if message['content'][0]['type'] == 'image' %}{{':'}}{% else %}{{': '}}{% endif %}{% for line in message['content'] %}{% if line['type'] == 'text' %}{{line['text']}}{% elif line['type'] == 'image' %}{{ '<image>' }}{% endif %}{% endfor %}<end_of_utterance>\n{% endfor %}{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}";
+
+    /// The same model's template in its source repo, which takes strings too.
+    const SMOLVLM_SOURCE: &str = "<|im_start|>{% for message in messages %}{{message['role'] | capitalize}}{% if message['content'] is string %}{{': ' + message['content']}}{% else %}{% if message['content'][0]['type'] == 'image' %}{{':'}}{% else %}{{': '}}{% endif %}{% for line in message['content'] %}{% if line['type'] == 'text' %}{{line['text']}}{% elif line['type'] == 'image' %}{{ '<image>' }}{% endif %}{% endfor %}{% endif %}<end_of_utterance>\n{% endfor %}{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}";
+
+    #[test]
+    fn a_template_that_only_renders_typed_parts_gets_parts() {
+        let out = render(SMOLVLM_GGUF, &msgs(&[("user", "What is the capital of France?")]), None, "", "", true)
+            .unwrap();
+        assert_eq!(out, "<|im_start|>User: What is the capital of France?<end_of_utterance>\nAssistant:");
+    }
+
+    #[test]
+    fn an_image_marker_survives_a_typed_parts_template() {
+        // mtmd counts this marker against the images it was given.
+        let out = render(SMOLVLM_GGUF, &msgs(&[("user", "<__media__>What color is the circle?")]), None, "", "", true)
+            .unwrap();
+        assert!(out.contains("User: <__media__>What color is the circle?"), "{out}");
+    }
+
+    #[test]
+    fn templates_that_take_strings_still_get_strings() {
+        assert!(!needs_typed_content(&template_of(CHATML), "", ""));
+        assert!(!needs_typed_content(&template_of(SMOLVLM_SOURCE), "", ""));
+        assert!(needs_typed_content(&template_of(SMOLVLM_GGUF), "", ""));
+        // Both spellings of SmolVLM's template now render the same prompt.
+        let pairs = msgs(&[("user", "Hi")]);
+        assert_eq!(
+            render(SMOLVLM_SOURCE, &pairs, None, "", "", true).unwrap(),
+            render(SMOLVLM_GGUF, &pairs, None, "", "", true).unwrap()
+        );
+    }
+
+    fn template_of(source: &'static str) -> minijinja::Template<'static, 'static> {
+        let env: &'static mut Environment<'static> = Box::leak(Box::new(Environment::new()));
+        env.add_template("t", source).unwrap();
+        env.get_template("t").unwrap()
     }
 
     #[test]
