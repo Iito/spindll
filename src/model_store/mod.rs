@@ -281,56 +281,7 @@ impl ModelStore {
         if reg.backfill_metadata() {
             reg.save(&self.registry_path())?;
         }
-        if reg.models.is_empty() {
-            println!("no models downloaded");
-            return Ok(());
-        }
-
-        let mut entries: Vec<_> = reg.models.iter().collect();
-        entries.sort_by_key(|(k, _)| (*k).clone());
-
-        // Pre-compute rows so we can size MODEL and ARCH columns to the
-        // longest entry. mlx-community paths blow past 35 chars; static
-        // widths either truncated or wasted space.
-        let rows: Vec<_> = entries
-            .iter()
-            .map(|(key, entry)| {
-                let display = display_name(key, entry);
-                let fmt = match entry.format {
-                    registry::ModelFormat::Gguf => "gguf",
-                    registry::ModelFormat::Mlx => "mlx",
-                };
-                let size = format_size(entry.size_bytes);
-                let arch = if entry.architecture.is_empty() {
-                    "-".to_string()
-                } else {
-                    entry.architecture.clone()
-                };
-                let desc = if entry.description.is_empty() {
-                    entry.model_name.clone()
-                } else {
-                    entry.description.clone()
-                };
-                (display, fmt, size, arch, desc)
-            })
-            .collect();
-
-        const PADDING: usize = 2;
-        let model_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max("MODEL".len()) + PADDING;
-        let arch_w  = rows.iter().map(|r| r.3.len()).max().unwrap_or(0).max("ARCH".len()) + PADDING;
-
-        println!(
-            "{:<model_w$} {:<5} {:>10}  {:<arch_w$}  DESCRIPTION",
-            "MODEL", "FMT", "SIZE", "ARCH"
-        );
-        let total_w = model_w + 1 + 5 + 1 + 10 + 2 + arch_w + 2 + "DESCRIPTION".len();
-        println!("{}", "-".repeat(total_w));
-        for (model, fmt, size, arch, desc) in rows {
-            println!(
-                "{:<model_w$} {:<5} {:>10}  {:<arch_w$}  {}",
-                model, fmt, size, arch, desc
-            );
-        }
+        print!("{}", render_list(&reg));
         Ok(())
     }
 
@@ -1167,6 +1118,78 @@ fn missing_files_error(key: &str, entry: &registry::ModelEntry) -> anyhow::Error
     anyhow::anyhow!("the files for {name} are gone ({}): {fix}", entry.path.display())
 }
 
+/// The table `spindll list` prints. A model whose files are gone shows
+/// "missing" as its size, and a line under the table says what to do.
+fn render_list(reg: &registry::Registry) -> String {
+    use std::fmt::Write;
+    if reg.models.is_empty() {
+        return "no models downloaded\n".to_string();
+    }
+    let mut out = String::new();
+
+    let mut entries: Vec<_> = reg.models.iter().collect();
+    entries.sort_by_key(|(k, _)| (*k).clone());
+
+    // Pre-compute rows so we can size MODEL and ARCH columns to the
+    // longest entry. mlx-community paths blow past 35 chars; static
+    // widths either truncated or wasted space.
+    let mut missing = 0;
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|(key, entry)| {
+            let display = display_name(key, entry);
+            let fmt = match entry.format {
+                registry::ModelFormat::Gguf => "gguf",
+                registry::ModelFormat::Mlx => "mlx",
+            };
+            let size = if files_present(entry) {
+                format_size(entry.size_bytes)
+            } else {
+                missing += 1;
+                "missing".to_string()
+            };
+            let arch = if entry.architecture.is_empty() {
+                "-".to_string()
+            } else {
+                entry.architecture.clone()
+            };
+            let desc = if entry.description.is_empty() {
+                entry.model_name.clone()
+            } else {
+                entry.description.clone()
+            };
+            (display, fmt, size, arch, desc)
+        })
+        .collect();
+
+    const PADDING: usize = 2;
+    let model_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max("MODEL".len()) + PADDING;
+    let arch_w  = rows.iter().map(|r| r.3.len()).max().unwrap_or(0).max("ARCH".len()) + PADDING;
+
+    let _ = writeln!(
+        out,
+        "{:<model_w$} {:<5} {:>10}  {:<arch_w$}  DESCRIPTION",
+        "MODEL", "FMT", "SIZE", "ARCH"
+    );
+    let total_w = model_w + 1 + 5 + 1 + 10 + 2 + arch_w + 2 + "DESCRIPTION".len();
+    let _ = writeln!(out, "{}", "-".repeat(total_w));
+    for (model, fmt, size, arch, desc) in rows {
+        let _ = writeln!(
+            out,
+            "{:<model_w$} {:<5} {:>10}  {:<arch_w$}  {}",
+            model, fmt, size, arch, desc
+        );
+    }
+    if missing > 0 {
+        let _ = writeln!(
+            out,
+            "\nmissing: the files are gone. `spindll run <name>` prints the command that \
+             downloads them again; `spindll rm <name>` drops the model."
+        );
+    }
+    out
+}
+
 /// Scan a directory for a multimodal projector GGUF file (`*mmproj*.gguf`).
 ///
 /// Returns the path to the first match, or `None` if no mmproj file is found.
@@ -1623,6 +1646,31 @@ mod tests {
         assert!(files_present(&mlx));
         std::fs::remove_file(mlx.path.join("config.json")).unwrap();
         assert!(!files_present(&mlx), "no config.json");
+    }
+
+    #[test]
+    fn list_marks_a_model_whose_files_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = Registry::default();
+        let mut kept = gguf_entry("o/kept-GGUF", "kept-q4_k_m.gguf");
+        kept.path = dir.path().join("kept-q4_k_m.gguf");
+        kept.size_bytes = 2048;
+        std::fs::write(&kept.path, b"fake").unwrap();
+        let mut gone = gguf_entry("o/gone-GGUF", "gone-q4_k_m.gguf");
+        gone.path = dir.path().join("gone-q4_k_m.gguf");
+        gone.size_bytes = 4096;
+        reg.add("o/kept-GGUF/kept-q4_k_m.gguf".into(), kept);
+        reg.add("o/gone-GGUF/gone-q4_k_m.gguf".into(), gone);
+
+        let out = render_list(&reg);
+        let row = |name: &str| out.lines().find(|l| l.starts_with(name)).unwrap_or_default();
+        assert!(row("o/gone-GGUF (q4_k_m)").contains(" missing "), "{out}");
+        assert!(row("o/kept-GGUF (q4_k_m)").contains(&format_size(2048)), "{out}");
+        assert!(!row("o/kept-GGUF (q4_k_m)").contains("missing"), "{out}");
+        assert!(out.contains("missing: the files are gone."), "{out}");
+
+        reg.models.remove("o/gone-GGUF/gone-q4_k_m.gguf");
+        assert!(!render_list(&reg).contains("missing"));
     }
 
     #[test]
