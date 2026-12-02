@@ -16,7 +16,7 @@ spindll pull llama3.1:8b
 # Or import from an existing Ollama installation
 spindll import --from-ollama
 
-# Start the server (gRPC on 50051, HTTP on 8080)
+# Start the server on localhost (gRPC on 50051, HTTP on 8080)
 spindll serve
 ```
 
@@ -115,6 +115,9 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 ```
 --port <PORT>              gRPC port [default: 50051]
 --http-port <PORT>         HTTP/SSE port [default: 8080]
+--host <ADDR>              Address both servers listen on [default: 127.0.0.1].
+                           The API has no authentication: pass 0.0.0.0 (other
+                           machines, Docker on Linux) only on a trusted network.
 --ctx-size <N>             Context window size [default: 2048]
 --gpu-layers <N>           GPU layers (omit to auto-detect)
 --budget <SIZE>            Memory budget, e.g. "8G". Default: full live availability
@@ -138,7 +141,7 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            macOS]. Pass a size with =, e.g. --ram-cache=8G
 ```
 
-While `serve` is running it writes a JSON lockfile (`pid`, `grpc_port`, `http_port`) to the system temp dir. `spindll status` reads this file to auto-detect the port, so `--port` is optional when a local server is running. Stale lockfiles are cleaned automatically when the referenced PID is no longer alive.
+While `serve` is running it writes a JSON lockfile (`pid`, `host`, `grpc_port`, `http_port`) to the system temp dir. `spindll status` reads this file to auto-detect the address, so `--port` is optional when a local server is running. Stale lockfiles are cleaned automatically when the referenced PID is no longer alive.
 
 ## API
 

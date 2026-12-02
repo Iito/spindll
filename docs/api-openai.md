@@ -13,6 +13,8 @@ Drop-in compatible with any OpenAI client. These endpoints follow the [OpenAI AP
 
 No API key is required. Clients that mandate one can use any non-empty string.
 
+The server listens on `127.0.0.1` by default. For a client on another machine, or in a Docker container on Linux, start it with `spindll serve --host 0.0.0.0`, and only on a network you trust: nothing authenticates requests.
+
 ## GET /v1/models
 
 ```bash
