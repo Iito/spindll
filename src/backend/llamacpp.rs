@@ -128,6 +128,18 @@ fn load_chat_template_override(path: &Path) -> Option<String> {
     Some(contents.trim().to_string())
 }
 
+/// The context a warm-up runs in: enough for its batches, and far less KV
+/// cache than a request's context.
+const WARM_UP_CTX: u32 = 512;
+
+/// What a warm-up decodes: a short prompt, then the one-token step every
+/// generated token takes. It needs both, since a backend picks different
+/// kernels for a batch of tokens and for a single one. Only what fits.
+fn warm_up_batches(n_ctx: u32) -> Vec<usize> {
+    let prompt = (n_ctx as usize).saturating_sub(2).min(32);
+    if prompt > 0 { vec![prompt, 1] } else { vec![1] }
+}
+
 pub struct LlamaCppBackend;
 
 impl LlamaCppBackend {
@@ -272,6 +284,44 @@ impl BackendModel for LlamaCppModel {
 
     fn supports_batching(&self) -> bool {
         true
+    }
+
+    /// Vulkan compiles each pipeline the first time a run needs it, which
+    /// made a server's first request about 5 s slower than the next ones
+    /// (gemma-3-4b on an RTX 3080: 4.6 s, then 0.36 s). The device keeps what
+    /// it compiled, so a short prompt and one generated token through a
+    /// throwaway context leave the request shapes ready.
+    fn warm_up(&self) -> anyhow::Result<()> {
+        // Nothing compiles for the CPU: there it would only cost time.
+        if self.gpu_layers == 0 {
+            return Ok(());
+        }
+        let n_ctx = self.n_ctx.min(WARM_UP_CTX);
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(n_ctx))
+            .with_n_batch(n_ctx);
+        let mut ctx = self
+            .model
+            .new_context(shared_backend(), ctx_params)
+            .map_err(|e| anyhow::anyhow!("failed to create the warm-up context: {e}"))?;
+        // Any real token does: the shapes are what get compiled.
+        let token = *self
+            .model
+            .vocab()
+            .tokenize(b"Hello", false, false)
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no token to warm up with"))?;
+        let mut pos = 0i32;
+        for n in warm_up_batches(n_ctx) {
+            let mut batch = LlamaBatch::new(n, 1);
+            for i in 0..n {
+                batch.add(token, pos, &[0], i + 1 == n)?;
+                pos += 1;
+            }
+            ctx.decode(&mut batch)
+                .map_err(|e| anyhow::anyhow!("warm-up decode of {n} tokens failed: {e}"))?;
+        }
+        Ok(())
     }
 
     fn kv_bytes_per_token(&self) -> u64 {
@@ -543,5 +593,17 @@ mod tests {
         // memory_budget == 0 means unlimited — auto n_ctx only capped by n_ctx_train.
         let n_ctx = resolve_n_ctx_pure(0, 4096, KV_BPT, 0, 0);
         assert_eq!(n_ctx, 4096);
+    }
+
+    #[test]
+    fn warm_up_runs_a_prompt_then_one_token_within_its_context() {
+        assert_eq!(warm_up_batches(WARM_UP_CTX), vec![32, 1]);
+        // A context too small for the whole prompt still gets both shapes.
+        assert_eq!(warm_up_batches(10), vec![8, 1]);
+        assert_eq!(warm_up_batches(2), vec![1]);
+        for n_ctx in [1, 2, 3, 33, 34, 512] {
+            let total: usize = warm_up_batches(n_ctx).iter().sum();
+            assert!(total <= n_ctx as usize, "n_ctx {n_ctx}: {total} tokens");
+        }
     }
 }

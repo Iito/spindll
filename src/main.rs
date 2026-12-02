@@ -704,6 +704,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 manager.set_batch_slots(batch_slots);
                 println!("batch scheduling: {batch_slots} concurrent slots per model");
             }
+            // A server's first request shouldn't pay for compiling GPU kernels.
+            manager.set_warm_up(true);
 
             let manager = manager.into_arc();
             let store = std::sync::Arc::new(spindll::model_store::ModelStore::new(None));
