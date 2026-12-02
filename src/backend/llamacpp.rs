@@ -30,6 +30,16 @@ static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 
 pub fn shared_backend() -> &'static LlamaBackend {
     BACKEND.get_or_init(|| {
+        // Keep an integrated GPU out of Vulkan for any program that embeds
+        // spindll. The CLI already did this before it started threads, which
+        // makes this call a no-op there.
+        #[cfg(all(feature = "vulkan", target_os = "windows"))]
+        {
+            // SAFETY: setting an environment variable is always sound on Windows.
+            if let Some(note) = unsafe { super::prefer_discrete_gpu() } {
+                tracing::info!("{note}");
+            }
+        }
         // Install the log filter BEFORE init so the backend's own ggml /
         // Metal init banners go through it instead of straight to stderr.
         // Don't call `void_logs()` afterwards: it replaces the filter with a
