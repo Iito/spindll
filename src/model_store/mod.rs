@@ -467,9 +467,11 @@ impl ModelStore {
     pub fn resolve_model_path(&self, model: &str) -> anyhow::Result<PathBuf> {
         let key = self.resolve_key(model)?;
         let reg = registry::Registry::load(&self.registry_path())?;
-        let path = &reg.models[&key].path;
-        std::fs::canonicalize(path)
-            .map_err(|_| anyhow::anyhow!("model file missing: {}", path.display()))
+        let entry = &reg.models[&key];
+        if !files_present(entry) {
+            return Err(missing_files_error(&key, entry));
+        }
+        std::fs::canonicalize(&entry.path).map_err(|_| missing_files_error(&key, entry))
     }
 
     /// Look up a model's on-disk format (GGUF or MLX) from the registry.
@@ -521,9 +523,11 @@ impl ModelStore {
         let key = self.resolve_key(model)?;
         let reg = registry::Registry::load(&self.registry_path())?;
         let entry = &reg.models[&key];
-
+        if !files_present(entry) {
+            return Err(missing_files_error(&key, entry));
+        }
         let path = std::fs::canonicalize(&entry.path)
-            .map_err(|_| anyhow::anyhow!("model file missing: {}", entry.path.display()))?;
+            .map_err(|_| missing_files_error(&key, entry))?;
 
         Ok(ResolvedModel {
             digest: entry.digest.clone(),
@@ -1083,6 +1087,86 @@ pub fn display_name(key: &str, entry: &registry::ModelEntry) -> String {
     }
 }
 
+/// Whether a registered model's files are still on disk. A link whose target
+/// was deleted, as when someone empties the HuggingFace cache by hand, counts
+/// as missing.
+fn files_present(entry: &registry::ModelEntry) -> bool {
+    match entry.format {
+        registry::ModelFormat::Gguf => entry.path.is_file(),
+        // The MLX bridge reports only that it got NULL back, so check what it
+        // reads before handing it the directory: `config.json`, the weights,
+        // and no link left pointing at nothing.
+        registry::ModelFormat::Mlx => {
+            let Ok(items) = std::fs::read_dir(&entry.path) else {
+                return false;
+            };
+            let (mut config, mut weights) = (false, false);
+            for item in items {
+                let Ok(item) = item else { return false };
+                if !item.path().exists() {
+                    return false;
+                }
+                let name = item.file_name();
+                let name = name.to_string_lossy();
+                config |= name == "config.json";
+                weights |= name.ends_with(".safetensors");
+            }
+            config && weights
+        }
+    }
+}
+
+/// The `spindll pull` that downloads a registered model's files again into
+/// the same entry. `--gguf` keeps Apple Silicon from fetching an MLX copy
+/// instead, and the quant picks the repo's file this entry is. None for a
+/// model imported from a path, which `pull` has no source for.
+fn repull_command(key: &str, entry: &registry::ModelEntry) -> Option<String> {
+    if entry.source == registry::ModelSource::ManuallyImported {
+        return None;
+    }
+    match entry.format {
+        registry::ModelFormat::Mlx => (!entry.repo.is_empty())
+            .then(|| format!("spindll pull {} --mlx", shell_arg(&entry.repo))),
+        registry::ModelFormat::Gguf if key.starts_with("ollama/") => Some(format!(
+            "spindll pull {} --gguf",
+            shell_arg(&display_name(key, entry))
+        )),
+        registry::ModelFormat::Gguf => {
+            if entry.repo.is_empty() {
+                return None;
+            }
+            let repo = shell_arg(&entry.repo);
+            Some(match download::extract_quant(&entry.filename) {
+                Some(quant) => format!("spindll pull {repo} --gguf --quant {quant}"),
+                None => format!("spindll pull {repo} --gguf"),
+            })
+        }
+    }
+}
+
+/// Quote a name for a command line when it holds more than the characters
+/// model names usually do, like the space in `<repo> (<quant>)`. Double
+/// quotes work the same in sh, cmd and PowerShell.
+fn shell_arg(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-+@".contains(c)) {
+        name.into()
+    } else {
+        format!("\"{name}\"").into()
+    }
+}
+
+/// The error for a registered model whose files are gone, naming the commands
+/// that fix it.
+fn missing_files_error(key: &str, entry: &registry::ModelEntry) -> anyhow::Error {
+    let name = display_name(key, entry);
+    let rm = format!("spindll rm {}", shell_arg(&name));
+    let fix = match repull_command(key, entry) {
+        Some(pull) => format!("run `{pull}` to download them again, or `{rm}` to drop the model"),
+        None => format!("import it again from where it lives, or run `{rm}` to drop the model"),
+    };
+    anyhow::anyhow!("the files for {name} are gone ({}): {fix}", entry.path.display())
+}
+
 /// Scan a directory for a multimodal projector GGUF file (`*mmproj*.gguf`).
 ///
 /// Returns the path to the first match, or `None` if no mmproj file is found.
@@ -1435,9 +1519,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ModelStore::new(Some(dir.path().to_path_buf()));
         std::fs::create_dir_all(store.models_dir()).unwrap();
-        // resolve() canonicalizes, so the entry needs a real path on disk.
+        // resolve() checks the files, so the entry needs a model on disk.
         let model_dir = store.models_dir().join("mlx-community/Meta-Llama-3.1-8B-Instruct-4bit");
         std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(model_dir.join("model.safetensors"), b"fake").unwrap();
         let mut entry =
             mlx_entry("mlx-community/Meta-Llama-3.1-8B-Instruct-4bit", "llama3.1-8b");
         entry.path = model_dir;
@@ -1462,6 +1548,110 @@ mod tests {
 
         let err = store.resolve("nope:7b").unwrap_err().to_string();
         assert!(err.contains("not found in registry"), "got: {err}");
+    }
+
+    /// Files deleted by hand, as when someone empties the HuggingFace cache,
+    /// must get an error naming the commands that fix it, not a bare path
+    /// (GGUF) or a NULL from deep in the MLX bridge.
+    #[test]
+    fn resolve_names_the_fix_when_a_models_files_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(Some(dir.path().to_path_buf()));
+        std::fs::create_dir_all(store.models_dir()).unwrap();
+        let repo = "Qwen/Qwen2.5-0.5B-Instruct-GGUF";
+        let key = format!("{repo}/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        let mut gguf = gguf_entry(repo, "qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        gguf.path = store.models_dir().join(&key);
+        write_entry(&store.registry_path(), &key, gguf);
+        // An MLX directory whose weights went with the cache.
+        let mlx_repo = "mlx-community/Qwen2.5-0.5B-Instruct-4bit";
+        let mlx_dir = store.models_dir().join(mlx_repo);
+        std::fs::create_dir_all(&mlx_dir).unwrap();
+        std::fs::write(mlx_dir.join("config.json"), "{}").unwrap();
+        let mut mlx = mlx_entry(mlx_repo, "");
+        mlx.path = mlx_dir;
+        write_entry(&store.registry_path(), mlx_repo, mlx);
+
+        let err = store.resolve(repo).unwrap_err().to_string();
+        assert!(err.contains(&format!("the files for {repo} (q4_k_m) are gone")), "got: {err}");
+        assert!(err.contains(&format!("`spindll pull {repo} --gguf --quant q4_k_m`")), "got: {err}");
+        assert!(err.contains(&format!("`spindll rm \"{repo} (q4_k_m)\"`")), "got: {err}");
+        // `run` reads the path through resolve_model_path.
+        assert_eq!(store.resolve_model_path(repo).unwrap_err().to_string(), err);
+
+        let err = store.resolve(mlx_repo).unwrap_err().to_string();
+        assert!(err.contains(&format!("`spindll pull {mlx_repo} --mlx`")), "got: {err}");
+        assert!(err.contains(&format!("`spindll rm {mlx_repo}`")), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_present_sees_links_left_pointing_at_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("hf-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for file in ["model.gguf", "config.json", "model.safetensors"] {
+            std::fs::write(cache.join(file), b"fake").unwrap();
+        }
+        let mut gguf = gguf_entry("o/r-GGUF", "model.gguf");
+        gguf.path = dir.path().join("model.gguf");
+        std::os::unix::fs::symlink(cache.join("model.gguf"), &gguf.path).unwrap();
+        let mut mlx = mlx_entry("o/r-4bit", "");
+        mlx.path = dir.path().join("mlx");
+        std::fs::create_dir_all(&mlx.path).unwrap();
+        for file in ["config.json", "model.safetensors"] {
+            std::os::unix::fs::symlink(cache.join(file), mlx.path.join(file)).unwrap();
+        }
+        assert!(files_present(&gguf));
+        assert!(files_present(&mlx));
+
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert!(!files_present(&gguf));
+        assert!(!files_present(&mlx));
+    }
+
+    #[test]
+    fn files_present_wants_the_mlx_weights_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mlx = mlx_entry("o/r-4bit", "");
+        mlx.path = dir.path().join("mlx");
+        assert!(!files_present(&mlx), "no directory");
+        std::fs::create_dir_all(&mlx.path).unwrap();
+        std::fs::write(mlx.path.join("config.json"), "{}").unwrap();
+        assert!(!files_present(&mlx), "no weights");
+        std::fs::write(mlx.path.join("model-00001-of-00002.safetensors"), b"fake").unwrap();
+        assert!(files_present(&mlx));
+        std::fs::remove_file(mlx.path.join("config.json")).unwrap();
+        assert!(!files_present(&mlx), "no config.json");
+    }
+
+    #[test]
+    fn repull_command_lands_on_the_same_entry() {
+        let mut ollama = gguf_entry("", "135m.gguf");
+        ollama.source = ModelSource::OllamaSourceDownloaded;
+        assert_eq!(
+            repull_command("ollama/smollm/135m.gguf", &ollama).as_deref(),
+            Some("spindll pull smollm:135m --gguf")
+        );
+        let repo = "ggml-org/SmolVLM-256M-Instruct-GGUF";
+        let hf = gguf_entry(repo, "SmolVLM-256M-Instruct-Q8_0.gguf");
+        assert_eq!(
+            repull_command(&format!("{repo}/SmolVLM-256M-Instruct-Q8_0.gguf"), &hf).as_deref(),
+            Some("spindll pull ggml-org/SmolVLM-256M-Instruct-GGUF --gguf --quant q8_0")
+        );
+        let mlx = mlx_entry("mlx-community/Qwen2.5-0.5B-Instruct-4bit", "");
+        assert_eq!(
+            repull_command("mlx-community/Qwen2.5-0.5B-Instruct-4bit", &mlx).as_deref(),
+            Some("spindll pull mlx-community/Qwen2.5-0.5B-Instruct-4bit --mlx")
+        );
+        let mut manual = gguf_entry("", "mine.gguf");
+        manual.source = ModelSource::ManuallyImported;
+        assert_eq!(repull_command("local/mine.gguf", &manual), None);
+        assert!(
+            missing_files_error("local/mine.gguf", &manual)
+                .to_string()
+                .contains("import it again from where it lives, or run `spindll rm local/mine.gguf`")
+        );
     }
 
     /// Regression: MLX entry uses remove_dir_all (remove_file errors on dirs).
