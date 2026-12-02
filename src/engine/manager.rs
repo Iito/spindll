@@ -120,6 +120,8 @@ pub struct ModelManager {
     ram_cache: Option<RamCache>,
     metrics: Arc<Metrics>,
     batch_slots: usize,
+    /// Warm each model up after loading it: see [`BackendModel::warm_up`].
+    warm_up: bool,
     /// Idle-reload gating: timestamp of last load/generate.
     last_activity: RwLock<Instant>,
     /// Idle-reload waits for this to hit zero.
@@ -199,6 +201,7 @@ impl ModelManager {
             ram_cache: None,
             metrics: Arc::new(Metrics::new()),
             batch_slots: 0,
+            warm_up: false,
             last_activity: RwLock::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
@@ -219,6 +222,7 @@ impl ModelManager {
             ram_cache: None,
             metrics: Arc::new(Metrics::new()),
             batch_slots: 0,
+            warm_up: false,
             last_activity: RwLock::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
@@ -239,6 +243,13 @@ impl ModelManager {
     /// that multiplexes concurrent requests through a single context.
     pub fn set_batch_slots(&mut self, slots: usize) {
         self.batch_slots = slots;
+    }
+
+    /// Warm each model up right after it loads, so its first request doesn't
+    /// pay for the GPU backend compiling its kernels. For servers: a one-shot
+    /// run would only move that cost.
+    pub fn set_warm_up(&mut self, on: bool) {
+        self.warm_up = on;
     }
 
     fn total_loaded_bytes(&self) -> u64 {
@@ -429,6 +440,14 @@ impl ModelManager {
         };
 
         let model = backend.load_model(path, load_params)?;
+        if self.warm_up {
+            let started = Instant::now();
+            match model.warm_up() {
+                Ok(()) => tracing::info!(name, elapsed_ms = started.elapsed().as_millis() as u64, "model warmed up"),
+                // The model works without it: only its first request is slower.
+                Err(e) => tracing::warn!(name, error = %e, "warm-up failed; the first request will compile instead"),
+            }
+        }
 
         if from_ram_cache
             && let Some(cache) = &self.ram_cache {
@@ -1316,6 +1335,63 @@ mod tests {
         assert!(err.contains("--features mlx"), "{err}");
         #[cfg(feature = "mlx")]
         assert!(err.contains("Apple Silicon"), "{err}");
+    }
+
+    /// Counts the warm-ups it's asked for.
+    struct WarmCountBackend(Arc<AtomicUsize>);
+
+    impl InferenceBackend for WarmCountBackend {
+        fn load_model(
+            &self,
+            _path: &Path,
+            _params: BackendLoadParams,
+        ) -> anyhow::Result<Box<dyn BackendModel>> {
+            Ok(Box::new(WarmCountModel(self.0.clone())))
+        }
+        fn name(&self) -> &str { "llamacpp" }
+    }
+
+    struct WarmCountModel(Arc<AtomicUsize>);
+
+    impl BackendModel for WarmCountModel {
+        fn generate(
+            &self,
+            _prompt: &str,
+            _params: &GenerateParams,
+            _on_token: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<GenerateResult> {
+            Ok(GenerateResult::default())
+        }
+        fn apply_chat_template(
+            &self,
+            _messages: &[(String, String)],
+            _tools: &[ToolSpec],
+            _tool_choice: &ToolChoice,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn warm_up(&self) -> anyhow::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn n_ctx(&self) -> u32 { 2048 }
+        fn size_bytes(&self) -> u64 { 100 }
+        fn kv_bytes_per_token(&self) -> u64 { 1 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    #[test]
+    fn only_a_server_warms_models_up_after_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fake_model_file(dir.path(), "m.gguf", 100);
+        let warm_ups = Arc::new(AtomicUsize::new(0));
+        let mut mgr = ModelManager::with_backends(vec![Box::new(WarmCountBackend(warm_ups.clone()))], 4300);
+        mgr.load_model("run", &p, None).unwrap();
+        assert_eq!(warm_ups.load(Ordering::SeqCst), 0, "a one-shot run doesn't warm up");
+
+        mgr.set_warm_up(true);
+        mgr.load_model("served", &p, None).unwrap();
+        assert_eq!(warm_ups.load(Ordering::SeqCst), 1);
     }
 
     #[test]
