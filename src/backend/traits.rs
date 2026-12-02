@@ -80,6 +80,14 @@ pub trait BackendModel: Send + Sync {
         false
     }
 
+    /// Run a little work through the model right after it loads, so a GPU
+    /// backend that compiles its kernels on first use does it now instead of
+    /// during the first request. A server calls this; a one-shot run doesn't,
+    /// since it would only move the cost. The default does nothing.
+    fn warm_up(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Per-token KV bytes for eviction sizing. Required so a new backend
     /// cannot silently underflow `total_loaded_bytes` by forgetting it.
     fn kv_bytes_per_token(&self) -> u64;
