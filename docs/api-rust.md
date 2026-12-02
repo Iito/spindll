@@ -34,6 +34,11 @@ manager.enable_kv_ram_cache(512 * 1_048_576);
 // MLX models are gated out via supports_batching()).
 manager.set_batch_slots(8);
 
+// Warm each model up after it loads, so its first request doesn't pay for
+// the GPU backend compiling its kernels (about 5 s on Vulkan). `spindll
+// serve` turns this on.
+manager.set_warm_up(true);
+
 // Enable RAM cache for recently-evicted model weights (4GB budget). After an
 // unload or eviction the manager reads the GGUF file once to pull it into the
 // OS page cache, so a reload skips the disk. It keeps no bytes itself.
