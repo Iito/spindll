@@ -83,6 +83,16 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         host: IpAddr,
 
+        /// A web page origin allowed to call the HTTP API, on top of local pages
+        /// (repeatable), e.g. https://ui.example.com:3000. `*` allows every site.
+        #[arg(long = "cors-origin", value_name = "ORIGIN")]
+        cors_origins: Vec<String>,
+
+        /// A host name the HTTP API answers on top of local ones (repeatable),
+        /// such as the name a reverse proxy forwards. Not needed with --host.
+        #[arg(long = "allow-host", value_name = "NAME")]
+        allow_hosts: Vec<String>,
+
         /// Default context size for loaded models
         #[arg(long, default_value = "2048")]
         ctx_size: u32,
@@ -609,6 +619,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             model,
             port,
             host,
+            cors_origins,
+            allow_hosts,
             ctx_size,
             gpu_layers,
             budget,
@@ -725,16 +737,29 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 let http_mgr = manager.clone();
                 let http_store = store.clone();
                 let http_addr = SocketAddr::new(host, http_port);
+                if cors_origins.iter().any(|o| o == "*") {
+                    eprintln!(
+                        "warning: --cors-origin '*' lets any web page open in a browser on this \
+                         machine call the API, which has no authentication"
+                    );
+                }
+                let access = spindll::http::WebAccess {
+                    origins: cors_origins,
+                    hosts: allow_hosts,
+                    any_host: !host.is_loopback(),
+                };
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        spindll::http::start_http_server(http_addr, http_mgr, http_store).await
+                    if let Err(e) = spindll::http::start_http_server_with(
+                        http_addr, http_mgr, http_store, access,
+                    )
+                    .await
                     {
                         tracing::error!("HTTP server error: {e}");
                     }
                 });
             }
             #[cfg(not(feature = "http"))]
-            let _ = http_port;
+            let _ = (http_port, cors_origins, allow_hosts);
 
             let effective_http_port = if cfg!(feature = "http") { http_port } else { 0 };
             spindll::lockfile::Lockfile::write(host, port, effective_http_port)?;
@@ -1209,6 +1234,30 @@ mod tests {
         );
         assert_eq!(host(&["spindll", "serve", "--host", "::"]), "::".parse::<IpAddr>().unwrap());
         assert!(Cli::try_parse_from(["spindll", "serve", "--host", "not-an-address"]).is_err());
+    }
+
+    /// `--cors-origin` and `--allow-host` repeat, and add nothing by default.
+    #[test]
+    fn serve_web_access_flags_repeat() {
+        use clap::Parser;
+
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Serve { cors_origins, allow_hosts, .. } => (cors_origins, allow_hosts),
+            _ => panic!("expected serve"),
+        };
+        assert_eq!(parse(&["spindll", "serve"]), (vec![], vec![]));
+        let (origins, hosts) = parse(&[
+            "spindll",
+            "serve",
+            "--cors-origin",
+            "https://a.example",
+            "--cors-origin",
+            "https://b.example",
+            "--allow-host",
+            "proxy.example",
+        ]);
+        assert_eq!(origins, ["https://a.example", "https://b.example"]);
+        assert_eq!(hosts, ["proxy.example"]);
     }
 
     /// `serve --ram-cache <model>` must not bind the model name to the flag.
