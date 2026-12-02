@@ -137,12 +137,15 @@ use std::sync::Arc;
 let manager = manager.into_arc();
 let store = Arc::new(ModelStore::new(None));
 
+// Both take a full address. Loopback keeps the server on this machine; the API
+// has no authentication, so bind 0.0.0.0 only on a network you trust.
+
 // HTTP server (spindll's "http" feature). Spawn it first: each call keeps
 // serving, so awaiting one would keep the other from starting.
-tokio::spawn(spindll::http::start_http_server(8080, manager.clone(), store.clone()));
+tokio::spawn(spindll::http::start_http_server(([127, 0, 0, 1], 8080).into(), manager.clone(), store.clone()));
 
 // gRPC server (always available). Returns on SIGINT or SIGTERM.
-spindll::grpc::start_server(50051, manager.clone(), store.clone()).await?;
+spindll::grpc::start_server(([127, 0, 0, 1], 50051).into(), manager.clone(), store.clone()).await?;
 ```
 
 ## Embedding the HTTP router
@@ -162,7 +165,7 @@ let spindll_router = spindll::http::router(manager, store);
 let app = axum::Router::new()
     .nest("/spindll", spindll_router);
 
-let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
 axum::serve(listener, app).await?;
 ```
 

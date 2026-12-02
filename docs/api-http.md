@@ -1,6 +1,6 @@
 # HTTP API
 
-The HTTP server runs on port 8080 by default (requires the `http` feature flag). All endpoints return JSON. CORS is enabled for all origins.
+The HTTP server runs on `127.0.0.1:8080` by default (`--host` / `--http-port` change it; requires the `http` feature flag). All endpoints return JSON. CORS is enabled for all origins.
 
 ## GET /health
 

@@ -2,6 +2,7 @@
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
 use clap::{Parser, Subcommand};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Spindll — a Rust-native GGUF inference engine.
 #[derive(Parser)]
@@ -74,6 +75,13 @@ enum Commands {
         /// Port to listen on
         #[arg(long, default_value = "50051")]
         port: u16,
+
+        /// Address to listen on, for gRPC and HTTP (0.0.0.0 = all interfaces)
+        ///
+        /// The default keeps the server on this machine. The API has no
+        /// authentication, so only open it to a network you trust.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
 
         /// Default context size for loaded models
         #[arg(long, default_value = "2048")]
@@ -238,19 +246,19 @@ enum Commands {
     },
 }
 
-/// gRPC port for the client subcommands: explicit flag, else the running
-/// server's lockfile.
+/// gRPC address for the client subcommands: an explicit port on loopback,
+/// else the running server's lockfile.
 ///
 /// The lockfile is read only when no flag was given — reading it unlinks a
 /// stale entry as a side effect, which a command told exactly where to connect
 /// has no business triggering. There is deliberately no default port: guessing
 /// one sends a mutating request at whatever else happens to be listening.
-fn server_grpc_port(flag: Option<u16>) -> anyhow::Result<u16> {
+fn server_grpc_addr(flag: Option<u16>) -> anyhow::Result<SocketAddr> {
     if let Some(p) = flag {
-        return Ok(p);
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p));
     }
     match spindll::lockfile::Lockfile::read() {
-        Some(lock) => Ok(lock.grpc_port),
+        Some(lock) => Ok(SocketAddr::new(lock.connect_host(), lock.grpc_port)),
         None => anyhow::bail!("no running server found (no lockfile); specify --port"),
     }
 }
@@ -263,13 +271,13 @@ fn server_grpc_port(flag: Option<u16>) -> anyhow::Result<u16> {
 /// response, so a stranger answering on the port fails the handshake instead of
 /// being mistaken for success.
 async fn connect_server(
-    port: u16,
+    addr: SocketAddr,
 ) -> anyhow::Result<spindll::proto::spindll_client::SpindllClient<tonic::transport::Channel>> {
-    spindll::proto::spindll_client::SpindllClient::connect(format!("http://127.0.0.1:{port}"))
+    spindll::proto::spindll_client::SpindllClient::connect(format!("http://{addr}"))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "cannot reach a spindll server on 127.0.0.1:{port} — \
+                "cannot reach a spindll server on {addr} — \
                  start one with `spindll serve` ({e})"
             )
         })
@@ -573,8 +581,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             store.remove(&model, purge)?;
         }
         Commands::Load { model, port } => {
-            let port = server_grpc_port(port)?;
-            let resp = connect_server(port)
+            let addr = server_grpc_addr(port)?;
+            let resp = connect_server(addr)
                 .await?
                 .load(spindll::proto::LoadRequest {
                     model: model.clone(),
@@ -589,8 +597,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             println!("{}", resp.message);
         }
         Commands::Unload { model, port } => {
-            let port = server_grpc_port(port)?;
-            connect_server(port)
+            let addr = server_grpc_addr(port)?;
+            connect_server(addr)
                 .await?
                 .unload(spindll::proto::UnloadRequest { model: model.clone() })
                 .await
@@ -600,6 +608,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
         Commands::Serve {
             model,
             port,
+            host,
             ctx_size,
             gpu_layers,
             budget,
@@ -704,13 +713,21 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 println!("{} ready", resolved.key);
             }
 
+            if !host.is_loopback() {
+                eprintln!(
+                    "warning: listening on {host}: other machines can reach this server, \
+                     and its API has no authentication"
+                );
+            }
+
             #[cfg(feature = "http")]
             if http_port > 0 {
                 let http_mgr = manager.clone();
                 let http_store = store.clone();
+                let http_addr = SocketAddr::new(host, http_port);
                 tokio::spawn(async move {
                     if let Err(e) =
-                        spindll::http::start_http_server(http_port, http_mgr, http_store).await
+                        spindll::http::start_http_server(http_addr, http_mgr, http_store).await
                     {
                         tracing::error!("HTTP server error: {e}");
                     }
@@ -720,8 +737,9 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             let _ = http_port;
 
             let effective_http_port = if cfg!(feature = "http") { http_port } else { 0 };
-            spindll::lockfile::Lockfile::write(port, effective_http_port)?;
-            let result = spindll::grpc::start_server(port, manager, store).await;
+            spindll::lockfile::Lockfile::write(host, port, effective_http_port)?;
+            let result =
+                spindll::grpc::start_server(SocketAddr::new(host, port), manager, store).await;
             spindll::lockfile::Lockfile::remove();
             result?;
         }
@@ -1082,8 +1100,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             }
         }
         Commands::Status { port } => {
-            let port = server_grpc_port(port)?;
-            let mut client = connect_server(port).await?;
+            let addr = server_grpc_addr(port)?;
+            let mut client = connect_server(addr).await?;
 
             let resp = client
                 .status(spindll::proto::StatusRequest {})
@@ -1157,7 +1175,10 @@ mod tests {
     fn grpc_port_flag_wins_without_touching_the_lockfile() {
         // Reading the lockfile unlinks stale entries, so a command told which
         // port to use must not consult it at all.
-        assert_eq!(server_grpc_port(Some(9999)).unwrap(), 9999);
+        assert_eq!(
+            server_grpc_addr(Some(9999)).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)
+        );
     }
 
     /// `--kv-scheme f16` is the documented default, so it must start the
@@ -1169,6 +1190,25 @@ mod tests {
         assert_eq!(requested_kv_scheme(None), None);
         assert_eq!(requested_kv_scheme(Some("turbo8v3")), Some("turbo8v3"));
         assert!(apply_kv_scheme(requested_kv_scheme(Some("f16"))).is_ok());
+    }
+
+    /// The API has no authentication, so `serve` must not open it to the
+    /// network unless told to.
+    #[test]
+    fn serve_binds_loopback_unless_given_a_host() {
+        use clap::Parser;
+
+        let host = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Serve { host, .. } => host,
+            _ => panic!("expected serve"),
+        };
+        assert_eq!(host(&["spindll", "serve"]), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            host(&["spindll", "serve", "--host", "0.0.0.0"]),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(host(&["spindll", "serve", "--host", "::"]), "::".parse::<IpAddr>().unwrap());
+        assert!(Cli::try_parse_from(["spindll", "serve", "--host", "not-an-address"]).is_err());
     }
 
     /// `serve --ram-cache <model>` must not bind the model name to the flag.
