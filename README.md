@@ -118,6 +118,11 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 --host <ADDR>              Address both servers listen on [default: 127.0.0.1].
                            The API has no authentication: pass 0.0.0.0 (other
                            machines, Docker on Linux) only on a trusted network.
+--cors-origin <ORIGIN>     A web page origin allowed to call the HTTP API on top
+                           of pages served from this machine (repeatable).
+                           `*` allows every site.
+--allow-host <NAME>        A host name the HTTP API answers on top of local ones
+                           (repeatable), such as the name a reverse proxy sends.
 --ctx-size <N>             Context window size [default: 2048]
 --gpu-layers <N>           GPU layers (omit to auto-detect)
 --budget <SIZE>            Memory budget, e.g. "8G". Default: full live availability
