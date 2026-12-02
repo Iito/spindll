@@ -22,8 +22,9 @@ pub(crate) const QUANT_PRIORITY: &[&str] = &[
 ];
 
 /// Full-precision tags used as fallback quant labels when no quantized
-/// variant string appears in the filename.
-const FULL_PRECISION: &[&str] = &["fp16", "bf16", "f32"];
+/// variant string appears in the filename. `f16` comes after `bf16`, which
+/// contains it: ggml-org's GGUFs spell half precision `f16`, others `fp16`.
+const FULL_PRECISION: &[&str] = &["fp16", "bf16", "f32", "f16"];
 
 /// Repo files worth mirroring for an MLX model: weights, configs/tokenizers,
 /// and the standalone `chat_template.jinja` newer repos ship — the template
@@ -74,7 +75,7 @@ fn split_shard_stem(filename: &str) -> Option<&str> {
 }
 
 /// Lower rank = more preferred. Files that don't match any known quant
-/// fall between the priority list and full-precision; fp16/bf16/f32 sort
+/// fall between the priority list and full-precision; fp16/bf16/f32/f16 sort
 /// last so we don't accidentally pull a 6 GB research weight when a 2 GB
 /// inference quant exists alongside it.
 pub(crate) fn rank_quant(filename: &str) -> usize {
@@ -84,7 +85,7 @@ pub(crate) fn rank_quant(filename: &str) -> usize {
             return i;
         }
     }
-    if lower.contains("fp16") || lower.contains("bf16") || lower.contains("f32") {
+    if FULL_PRECISION.iter().any(|tag| lower.contains(tag)) {
         return usize::MAX;
     }
     QUANT_PRIORITY.len()
@@ -359,6 +360,16 @@ mod tests {
         assert!(quant_matches("SmolVLM-256M-Instruct-Q8_0.gguf", "Q8_0"));
         assert!(quant_matches("qwen2.5-0.5b-instruct-q4_k_m.gguf", "Q4_K_M"));
         assert!(!quant_matches("qwen2.5-0.5b-instruct-q4_k_m.gguf", "q8_0"));
+    }
+
+    #[test]
+    fn f16_is_a_full_precision_tag() {
+        // ggml-org's GGUFs spell half precision `f16`, not `fp16`.
+        assert_eq!(extract_quant("SmolVLM-256M-Instruct-f16.gguf"), Some("f16"));
+        assert_eq!(extract_quant("model-bf16.gguf"), Some("bf16"));
+        assert_eq!(extract_quant("model-fp16.gguf"), Some("fp16"));
+        assert_eq!(rank_quant("SmolVLM-256M-Instruct-f16.gguf"), usize::MAX);
+        assert!(rank_quant("SmolVLM-256M-Instruct-Q8_0.gguf") < rank_quant("SmolVLM-256M-Instruct-f16.gguf"));
     }
 
     #[test]
