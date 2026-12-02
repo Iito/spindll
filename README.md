@@ -146,7 +146,7 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            macOS]. Pass a size with =, e.g. --ram-cache=8G
 ```
 
-While `serve` is running it writes a JSON lockfile (`pid`, `host`, `grpc_port`, `http_port`) to the system temp dir. `spindll status` reads this file to auto-detect the address, so `--port` is optional when a local server is running. Stale lockfiles are cleaned automatically when the referenced PID is no longer alive.
+While `serve` is running it writes a JSON lockfile (`pid`, `host`, `grpc_port`, `http_port`) to the system temp dir. `spindll status` reads this file to auto-detect the address, so `--port` is optional when a local server is running. With `--port`, `status`, `load` and `unload` connect to 127.0.0.1, or to the address `--host` gives. Stale lockfiles are cleaned automatically when the referenced PID is no longer alive.
 
 ## API
 
