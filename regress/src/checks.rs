@@ -375,20 +375,6 @@ impl Suite {
                 None => Found::skip("no run to read"),
             })
         });
-        let floor = self.settings.min_tok_s;
-        self.check("run.speed", &format!("generation runs at {floor} tokens/s or more"), |s| {
-            let ran = s.run_main("run-speed", &["run", profile::TEXT.repo, profile::LONG_PROMPT, "--max-tokens", "64"], RUN_LIMIT)?;
-            if !ran.ok() {
-                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
-            }
-            let Some(g) = proc::generation(&ran.stdout) else {
-                return Ok(Found::fail("no \"generation complete\" line").logs(ran.logs()));
-            };
-            let tok_s = g.tok_s();
-            let detail = format!("{tok_s:.0} tokens/s ({} tokens in {} ms), floor {floor}", g.completion_tokens, g.elapsed_ms);
-            let metrics = json!({"tok_s": (tok_s * 10.0).round() / 10.0, "completion_tokens": g.completion_tokens, "elapsed_ms": g.elapsed_ms});
-            Ok(if tok_s >= floor { Found::pass(detail) } else { Found::fail(detail) }.logs(ran.logs()).metrics(metrics))
-        });
     }
 
     // ---- vision ------------------------------------------------------------
@@ -528,6 +514,25 @@ impl Suite {
         let base = server.base();
         let logs = server.logs();
         let http_port = server.http;
+        // The first two chats, before anything else asks for one. Vulkan
+        // compiles its pipelines on first use, so a server that doesn't warm
+        // up pays seconds on its first request: 4.6 s against 0.36 s for
+        // gemma-3-4b on an RTX 3080. One run per process can't show that.
+        let floor = self.settings.min_tok_s;
+        let mut warm = None;
+        self.check("server.first-request", "the first chat after loading is not much slower than the next", |s| {
+            let first = timed_chat(&s.client, &base, model)?;
+            let second = timed_chat(&s.client, &base, model)?;
+            let found = first_request_verdict(&first, &second);
+            warm = Some(second);
+            Ok(found.logs(logs.clone()))
+        });
+        self.check("server.speed", &format!("a warm chat generates {floor} tokens/s or more"), |_| {
+            Ok(match &warm {
+                Some(w) => speed_verdict(w, floor).logs(logs.clone()),
+                None => Found::skip("no warm chat was timed"),
+            })
+        });
         // The API has no authentication, so `serve` without --host must keep it
         // on this machine. 0.10.0-rc.4 and older bound every interface.
         self.check("server.loopback", "serve listens on this machine only, unless --host says otherwise", |s| {
@@ -868,6 +873,51 @@ fn marks_missing(stdout: &str, stderr: &str, name: &str) -> std::result::Result<
     }
 }
 
+/// One timed chat request.
+struct Timed {
+    status: u16,
+    tokens: u64,
+    elapsed: Duration,
+}
+
+fn timed_chat(client: &Client, base: &str, model: &str) -> Result<Timed> {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": profile::LONG_PROMPT}],
+        "max_tokens": 64,
+        "temperature": 0,
+    });
+    let started = Instant::now();
+    let (status, reply) = http::post_json(client, &format!("{base}/v1/chat/completions"), &body)?;
+    let elapsed = started.elapsed();
+    let tokens = reply["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    Ok(Timed { status, tokens, elapsed })
+}
+
+/// Fails only when the first chat took both three times the second and over
+/// a second more, which is what compiling on first use looks like.
+fn first_request_verdict(first: &Timed, second: &Timed) -> Found {
+    if first.status != 200 || second.status != 200 {
+        return Found::fail(format!("HTTP {} and {}", first.status, second.status));
+    }
+    let (a, b) = (first.elapsed.as_millis() as u64, second.elapsed.as_millis() as u64);
+    let detail = format!("first {a} ms, then {b} ms");
+    let metrics = json!({"first_ms": a, "second_ms": b});
+    if a > 3 * b && a > b + 1000 { Found::fail(detail) } else { Found::pass(detail) }.metrics(metrics)
+}
+
+/// Tokens per second over the whole request, as a client sees it.
+fn speed_verdict(warm: &Timed, floor: f64) -> Found {
+    if warm.status != 200 || warm.tokens == 0 {
+        return Found::fail(format!("HTTP {}, {} tokens", warm.status, warm.tokens));
+    }
+    let tok_s = warm.tokens as f64 / warm.elapsed.as_secs_f64();
+    let ms = warm.elapsed.as_millis() as u64;
+    let detail = format!("{tok_s:.0} tokens/s ({} tokens in {ms} ms), floor {floor}", warm.tokens);
+    let metrics = json!({"tok_s": (tok_s * 10.0).round() / 10.0, "completion_tokens": warm.tokens, "elapsed_ms": ms});
+    if tok_s >= floor { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
+}
+
 /// `Err` with the reason when `path` isn't a readable GGUF.
 fn opens_as_gguf(path: &Path) -> std::result::Result<(), String> {
     use std::io::Read;
@@ -1012,6 +1062,27 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
         assert!(marks_missing(LIST, "", qwen).unwrap_err().contains("no line saying what to do"));
         assert!(marks_missing(LIST, hint, "smollm:135m").unwrap_err().contains("as if nothing had happened"));
         assert!(marks_missing(LIST, hint, "other:1b").unwrap_err().contains("isn't listed"));
+    }
+
+    fn timed(ms: u64, tokens: u64) -> Timed {
+        Timed { status: 200, tokens, elapsed: Duration::from_millis(ms) }
+    }
+
+    #[test]
+    fn a_first_chat_that_compiles_fails_and_noise_passes() {
+        // rc.6 on an RTX 3080 with gemma-3-4b: compiling on first use.
+        assert_eq!(first_request_verdict(&timed(4608, 43), &timed(362, 43)).outcome, Outcome::Fail);
+        // Metal: a little slower first, not a compile.
+        assert_eq!(first_request_verdict(&timed(454, 49), &timed(406, 49)).outcome, Outcome::Pass);
+        // Three times as slow, but under a second more.
+        assert_eq!(first_request_verdict(&timed(900, 64), &timed(250, 64)).outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn speed_is_warm_tokens_over_the_whole_request() {
+        assert_eq!(speed_verdict(&timed(400, 64), 150.0).outcome, Outcome::Pass); // 160 tokens/s
+        assert_eq!(speed_verdict(&timed(500, 64), 150.0).outcome, Outcome::Fail); // 128 tokens/s
+        assert_eq!(speed_verdict(&timed(100, 0), 5.0).outcome, Outcome::Fail);
     }
 
     #[test]
