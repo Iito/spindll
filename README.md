@@ -271,7 +271,7 @@ The release binary links dynamically against system libraries. The Linux release
 sudo apt install -y libssl3 libgomp1 libvulkan1
 ```
 
-On a machine with both an integrated and a discrete GPU, the Vulkan builds (Linux and Windows) run on the discrete one only: llama.cpp ran much slower with the integrated GPU in its device list, so spindll hides it at start-up. To choose the devices yourself, set `GGML_VK_VISIBLE_DEVICES` to their indices in the order `vulkaninfo --summary` lists them, for example `GGML_VK_VISIBLE_DEVICES=1`.
+On a machine with both an integrated and a discrete GPU, the Vulkan builds (Linux and Windows) use the discrete one only: spindll hides the integrated GPU from llama.cpp at start-up. To choose the devices yourself, set `GGML_VK_VISIBLE_DEVICES` to their indices in the order `vulkaninfo --summary` lists them, for example `GGML_VK_VISIBLE_DEVICES=1`.
 
 (These are pre-installed on Ubuntu/Debian/Fedora desktop; minimal server images require the install.)
 
