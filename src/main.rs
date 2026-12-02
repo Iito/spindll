@@ -55,6 +55,10 @@ enum Commands {
         /// gRPC port of the running server (default: from the server lockfile)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Address of the running server, with --port [default: 127.0.0.1]
+        #[arg(long, requires = "port")]
+        host: Option<IpAddr>,
     },
 
     /// Unload a model from memory on the running server (keeps it on disk)
@@ -65,6 +69,10 @@ enum Commands {
         /// gRPC port of the running server (default: from the server lockfile)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Address of the running server, with --port [default: 127.0.0.1]
+        #[arg(long, requires = "port")]
+        host: Option<IpAddr>,
     },
 
     /// Start the gRPC server (models loaded dynamically via Load RPC)
@@ -253,19 +261,23 @@ enum Commands {
         /// Port of the running server (auto-detected from lockfile if omitted)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Address of the running server, with --port [default: 127.0.0.1]
+        #[arg(long, requires = "port")]
+        host: Option<IpAddr>,
     },
 }
 
-/// gRPC address for the client subcommands: an explicit port on loopback,
-/// else the running server's lockfile.
+/// gRPC address for the client subcommands: an explicit port, on `--host` or
+/// else loopback, or the running server's lockfile.
 ///
 /// The lockfile is read only when no flag was given — reading it unlinks a
 /// stale entry as a side effect, which a command told exactly where to connect
 /// has no business triggering. There is deliberately no default port: guessing
 /// one sends a mutating request at whatever else happens to be listening.
-fn server_grpc_addr(flag: Option<u16>) -> anyhow::Result<SocketAddr> {
-    if let Some(p) = flag {
-        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p));
+fn server_grpc_addr(host: Option<IpAddr>, port: Option<u16>) -> anyhow::Result<SocketAddr> {
+    if let Some(p) = port {
+        return Ok(SocketAddr::new(host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)), p));
     }
     match spindll::lockfile::Lockfile::read() {
         Some(lock) => Ok(SocketAddr::new(lock.connect_host(), lock.grpc_port)),
@@ -590,8 +602,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             let store = spindll::model_store::ModelStore::new(None);
             store.remove(&model, purge)?;
         }
-        Commands::Load { model, port } => {
-            let addr = server_grpc_addr(port)?;
+        Commands::Load { model, port, host } => {
+            let addr = server_grpc_addr(host, port)?;
             let resp = connect_server(addr)
                 .await?
                 .load(spindll::proto::LoadRequest {
@@ -606,8 +618,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             // the name to use for unload and in API requests.
             println!("{}", resp.message);
         }
-        Commands::Unload { model, port } => {
-            let addr = server_grpc_addr(port)?;
+        Commands::Unload { model, port, host } => {
+            let addr = server_grpc_addr(host, port)?;
             connect_server(addr)
                 .await?
                 .unload(spindll::proto::UnloadRequest { model: model.clone() })
@@ -1124,8 +1136,8 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 }
             }
         }
-        Commands::Status { port } => {
-            let addr = server_grpc_addr(port)?;
+        Commands::Status { port, host } => {
+            let addr = server_grpc_addr(host, port)?;
             let mut client = connect_server(addr).await?;
 
             let resp = client
@@ -1201,9 +1213,24 @@ mod tests {
         // Reading the lockfile unlinks stale entries, so a command told which
         // port to use must not consult it at all.
         assert_eq!(
-            server_grpc_addr(Some(9999)).unwrap(),
+            server_grpc_addr(None, Some(9999)).unwrap(),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)
         );
+    }
+
+    /// A server started with `--host ::1` or a LAN address answers only there,
+    /// so a client given its port needs its address too.
+    #[test]
+    fn client_host_flag_reaches_a_server_off_ipv4_loopback() {
+        use clap::Parser;
+
+        let v6: IpAddr = "::1".parse().unwrap();
+        assert_eq!(server_grpc_addr(Some(v6), Some(50051)).unwrap(), SocketAddr::new(v6, 50051));
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(server_grpc_addr(Some(lan), Some(50051)).unwrap(), SocketAddr::new(lan, 50051));
+        // Without --port the lockfile knows the address, so --host alone is refused.
+        assert!(Cli::try_parse_from(["spindll", "status", "--host", "::1"]).is_err());
+        assert!(Cli::try_parse_from(["spindll", "load", "m", "--host", "::1", "--port", "50051"]).is_ok());
     }
 
     /// `--kv-scheme f16` is the documented default, so it must start the
