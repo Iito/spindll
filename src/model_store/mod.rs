@@ -281,7 +281,11 @@ impl ModelStore {
         if reg.backfill_metadata() {
             reg.save(&self.registry_path())?;
         }
-        print!("{}", render_list(&reg));
+        let (table, hint) = render_list(&reg);
+        print!("{table}");
+        if let Some(hint) = hint {
+            eprintln!("\n{hint}");
+        }
         Ok(())
     }
 
@@ -1118,12 +1122,14 @@ fn missing_files_error(key: &str, entry: &registry::ModelEntry) -> anyhow::Error
     anyhow::anyhow!("the files for {name} are gone ({}): {fix}", entry.path.display())
 }
 
-/// The table `spindll list` prints. A model whose files are gone shows
-/// "missing" as its size, and a line under the table says what to do.
-fn render_list(reg: &registry::Registry) -> String {
+/// The table `spindll list` prints, where a model whose files are gone shows
+/// "missing" as its size, and then the line saying what to do about it. That
+/// line goes to stderr, so a script reading the table never takes it for a
+/// model.
+fn render_list(reg: &registry::Registry) -> (String, Option<&'static str>) {
     use std::fmt::Write;
     if reg.models.is_empty() {
-        return "no models downloaded\n".to_string();
+        return ("no models downloaded\n".to_string(), None);
     }
     let mut out = String::new();
 
@@ -1180,14 +1186,11 @@ fn render_list(reg: &registry::Registry) -> String {
             model, fmt, size, arch, desc
         );
     }
-    if missing > 0 {
-        let _ = writeln!(
-            out,
-            "\nmissing: the files are gone. `spindll run <name>` prints the command that \
-             downloads them again; `spindll rm <name>` drops the model."
-        );
-    }
-    out
+    let hint = (missing > 0).then_some(
+        "missing: the files are gone. `spindll run <name>` prints the command that \
+         downloads them again; `spindll rm <name>` drops the model.",
+    );
+    (out, hint)
 }
 
 /// Scan a directory for a multimodal projector GGUF file (`*mmproj*.gguf`).
@@ -1662,15 +1665,17 @@ mod tests {
         reg.add("o/kept-GGUF/kept-q4_k_m.gguf".into(), kept);
         reg.add("o/gone-GGUF/gone-q4_k_m.gguf".into(), gone);
 
-        let out = render_list(&reg);
+        let (out, hint) = render_list(&reg);
         let row = |name: &str| out.lines().find(|l| l.starts_with(name)).unwrap_or_default();
         assert!(row("o/gone-GGUF (q4_k_m)").contains(" missing "), "{out}");
         assert!(row("o/kept-GGUF (q4_k_m)").contains(&format_size(2048)), "{out}");
         assert!(!row("o/kept-GGUF (q4_k_m)").contains("missing"), "{out}");
-        assert!(out.contains("missing: the files are gone."), "{out}");
+        assert!(hint.is_some_and(|h| h.starts_with("missing: the files are gone.")));
+        assert!(!out.contains("the files are gone"), "the hint is for stderr: {out}");
 
         reg.models.remove("o/gone-GGUF/gone-q4_k_m.gguf");
-        assert!(!render_list(&reg).contains("missing"));
+        let (out, hint) = render_list(&reg);
+        assert!(!out.contains("missing") && hint.is_none(), "{out}");
     }
 
     #[test]
