@@ -487,13 +487,16 @@ private final class ModelState: @unchecked Sendable {
     /// The KV scheme this model generates with: `--kv-scheme`, or nil (f16)
     /// for a model that can't take one (`directCacheWriterModelTypes`).
     let kvScheme: String?
+    /// Token ids that end generation (`stopTokenIds(_:modelDirectory:)`).
+    let stopTokenIds: Set<Int>
     init(_ container: ModelContainer, modelDigest: String, isVLM: Bool = false,
-         hasChatTemplate: Bool = true, kvScheme: String?) {
+         hasChatTemplate: Bool = true, kvScheme: String?, stopTokenIds: Set<Int>) {
         self.container = container
         self.promptCache = PromptCache(modelDigest: modelDigest)
         self.isVLM = isVLM
         self.hasChatTemplate = hasChatTemplate
         self.kvScheme = kvScheme
+        self.stopTokenIds = stopTokenIds
     }
 }
 
@@ -527,6 +530,55 @@ private func warnMissingChatTemplate(modelPath: String, isVLM: Bool) {
     fputs("[mlx-bridge]   Text requests fall back to generic ChatML (wrong special tokens for\n", stderr)
     fputs("[mlx-bridge]   most models). Newer HF repos ship the template as chat_template.jinja —\n", stderr)
     fputs("[mlx-bridge]   re-pull the model to fetch it.\n", stderr)
+}
+
+/// Token texts that end a turn, from llama.cpp's end-of-generation list, so
+/// the MLX path stops where the GGUF path does. Many MLX conversions name only
+/// `<eos>` in config.json: gemma-3 keeps `<end_of_turn>` in a
+/// generation_config.json its MLX repos often leave out, and mlx-swift-lm adds
+/// it as an extra EOS token only for models it loads from its own registry.
+/// Without these, a chat runs past the end of its turn until max_tokens and
+/// prints the marker as text.
+private let endOfTurnTokens = [
+    "<|eot_id|>", "<|eom_id|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>",
+    "<end_of_turn>", "<end_of_utterance>", "<|endoftext|>", "<|end_of_text|>",
+    "<EOT>", "_<EOT>",
+]
+
+/// `eos_token_id` from the model's generation_config.json: one id or a list.
+private func generationConfigEOSIds(_ modelDirectory: URL) -> [Int] {
+    guard
+        let data = try? Data(contentsOf: modelDirectory.appendingPathComponent("generation_config.json")),
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else { return [] }
+    switch object["eos_token_id"] {
+    case let id as Int: return [id]
+    case let ids as [Int]: return ids
+    default: return []
+    }
+}
+
+/// Every token id that ends generation for this model: the tokenizer's EOS and
+/// unknown tokens, `eos_token_id` from config.json and generation_config.json,
+/// mlx-swift-lm's extra EOS tokens, and whichever `endOfTurnTokens` the
+/// vocabulary has.
+private func stopTokenIds(_ container: ModelContainer, modelDirectory: URL) async -> Set<Int> {
+    let fromGenerationConfig = generationConfigEOSIds(modelDirectory)
+    return await container.perform { context in
+        var ids = Set(fromGenerationConfig)
+        if let eos = context.tokenizer.eosTokenId { ids.insert(eos) }
+        if let unk = context.tokenizer.unknownTokenId { ids.insert(unk) }
+        ids.formUnion(context.configuration.eosTokenIds)
+        for token in Array(context.configuration.extraEOSTokens) + endOfTurnTokens {
+            // Some tokenizers answer a text they don't know with the unknown
+            // token's id rather than nil.
+            if let id = context.tokenizer.convertTokenToId(token),
+               id != context.tokenizer.unknownTokenId {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +636,8 @@ public func mlxModelLoad(_ path: UnsafePointer<CChar>?) -> UnsafeMutableRawPoint
             let hasTemplate = await probeChatTemplate(container)
             if !hasTemplate { warnMissingChatTemplate(modelPath: modelPath, isVLM: true) }
             box.value = ModelState(container, modelDigest: cacheNamespace, isVLM: true,
-                                   hasChatTemplate: hasTemplate, kvScheme: kvScheme)
+                                   hasChatTemplate: hasTemplate, kvScheme: kvScheme,
+                                   stopTokenIds: await stopTokenIds(container, modelDirectory: url))
         } catch {
             // Fall back to LLM for text-only architectures.
             do {
@@ -595,7 +648,8 @@ public func mlxModelLoad(_ path: UnsafePointer<CChar>?) -> UnsafeMutableRawPoint
                 let hasTemplate = await probeChatTemplate(container)
                 if !hasTemplate { warnMissingChatTemplate(modelPath: modelPath, isVLM: false) }
                 box.value = ModelState(container, modelDigest: cacheNamespace, isVLM: false,
-                                       hasChatTemplate: hasTemplate, kvScheme: kvScheme)
+                                       hasChatTemplate: hasTemplate, kvScheme: kvScheme,
+                                       stopTokenIds: await stopTokenIds(container, modelDirectory: url))
             } catch {
                 // box.value stays nil; Rust side receives NULL
             }
@@ -680,18 +734,7 @@ public func mlxGenerate(
                     parameters: withPrefillStep(params, count: tokenIds.count)
                 )
                 var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
-
-                var stopTokenIds: Set<Int> = []
-                if let eos = context.tokenizer.eosTokenId { stopTokenIds.insert(eos) }
-                if let unk = context.tokenizer.unknownTokenId { stopTokenIds.insert(unk) }
-                for id in context.configuration.eosTokenIds { stopTokenIds.insert(id) }
-                // Resolve string-form stop tokens to ids — Gemma3 (`<end_of_turn>`),
-                // Phi (`<|end|>`), SmolLM (`<turn|>`) etc. live here, not in eosTokenIds.
-                for token in context.configuration.extraEOSTokens {
-                    if let id = context.tokenizer.convertTokenToId(token) {
-                        stopTokenIds.insert(id)
-                    }
-                }
+                let stopTokenIds = state.stopTokenIds
 
                 var cancelled = false
                 while let tokenId = iterator.next() {
@@ -1028,16 +1071,7 @@ public func mlxChatGenerate(
                 }
 
                 var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
-
-                var stopTokenIds: Set<Int> = []
-                if let eos = context.tokenizer.eosTokenId { stopTokenIds.insert(eos) }
-                if let unk = context.tokenizer.unknownTokenId { stopTokenIds.insert(unk) }
-                for id in context.configuration.eosTokenIds { stopTokenIds.insert(id) }
-                for token in context.configuration.extraEOSTokens {
-                    if let id = context.tokenizer.convertTokenToId(token) {
-                        stopTokenIds.insert(id)
-                    }
-                }
+                let stopTokenIds = state.stopTokenIds
 
                 var cancelled = false
                 var generatedTokenIds: [Int32] = []
@@ -1298,16 +1332,7 @@ public func mlxChatGenerateVision(
                     parameters: params
                 )
                 var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
-
-                var stopTokenIds: Set<Int> = []
-                if let eos = context.tokenizer.eosTokenId { stopTokenIds.insert(eos) }
-                if let unk = context.tokenizer.unknownTokenId { stopTokenIds.insert(unk) }
-                for id in context.configuration.eosTokenIds { stopTokenIds.insert(id) }
-                for token in context.configuration.extraEOSTokens {
-                    if let id = context.tokenizer.convertTokenToId(token) {
-                        stopTokenIds.insert(id)
-                    }
-                }
+                let stopTokenIds = state.stopTokenIds
 
                 var cancelled = false
                 while let tokenId = iterator.next() {
