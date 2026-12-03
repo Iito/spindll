@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **MLX chats stop at the end of the model's turn** — gemma-3's MLX conversions list only `<eos>` as a stop token in config.json, and keep `<end_of_turn>`, which ends every reply, in a generation_config.json those repos leave out. So on MLX a gemma-3 reply ran on past its turn to `max_tokens`, printing `<end_of_turn>` markers and stray text: asked for three colours at temperature 0, gemma-3-1b answered in 13 tokens and then filled the other 67 of an 80-token limit. The MLX path now also stops on the end-of-turn tokens llama.cpp stops on (`<end_of_turn>`, `<|im_end|>`, `<|eot_id|>`, `<end_of_utterance>` and the like) when the vocabulary has them, and on generation_config.json's `eos_token_id` when a repo ships one. GGUF models already stopped there.
+
 ## [0.10.0] - 2026-12-02
 
 ### Added
