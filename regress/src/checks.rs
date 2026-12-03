@@ -379,13 +379,21 @@ impl Suite {
 
     // ---- vision ------------------------------------------------------------
 
-    fn vision(&mut self) {
+    /// The red circle the vision checks ask about, written to the run's folder.
+    fn red_circle(&self) -> std::io::Result<String> {
         let image = self.settings.out.join("red-circle.png");
-        if let Err(e) = fs::write(&image, crate::png::red_circle(256)) {
-            self.check("vision.image", "a vision model names the colour in an image", |_| Ok(Found::fail(format!("writing the image: {e}"))));
-            return;
-        }
-        let image = image.display().to_string();
+        fs::write(&image, crate::png::red_circle(256))?;
+        Ok(image.display().to_string())
+    }
+
+    fn vision(&mut self) {
+        let image = match self.red_circle() {
+            Ok(image) => image,
+            Err(e) => {
+                self.check("vision.image", "a vision model names the colour in an image", |_| Ok(Found::fail(format!("writing the image: {e}"))));
+                return;
+            }
+        };
         let repo = profile::VISION_REPO;
         let pulled = self.check("vision.pull", "pull a vision model and its projector", |s| {
             let ran = s.run_main("pull-vision", &["pull", repo, "--gguf", "--quant", profile::VISION_KEPT], PULL_LIMIT)?;
@@ -691,18 +699,7 @@ impl Suite {
             return;
         }
         let model = profile::MLX_TEXT;
-        let pulled = self.check("mlx.pull", "pull an MLX model", |s| {
-            let ran = s.run_main("pull-mlx", &["pull", model, "--mlx"], PULL_LIMIT)?;
-            if !ran.ok() {
-                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
-            }
-            let mut detail = format!("{model} pulled");
-            if s.revision(model).as_deref() != Some(profile::MLX_REVISION) {
-                detail.push_str(&format!("; revision {}", s.revision(model).as_deref().unwrap_or("?")));
-            }
-            Ok(Found::pass(detail).logs(ran.logs()))
-        });
-        if !pulled {
+        if !self.pull_mlx("mlx.pull", "pull an MLX model", model, profile::MLX_REVISION, "pull-mlx") {
             return;
         }
         self.check("mlx.answer", "a one-shot MLX run answers correctly", |s| {
@@ -756,6 +753,43 @@ impl Suite {
                 ))
             });
         }
+
+        self.mlx_vision();
+    }
+
+    /// Pull MLX `model` as check `id`, noting a revision other than the one
+    /// the suite was written against.
+    fn pull_mlx(&mut self, id: &str, title: &str, model: &str, revision: &str, label: &str) -> bool {
+        self.check(id, title, |s| {
+            let ran = s.run_main(label, &["pull", model, "--mlx"], PULL_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+            }
+            let mut detail = format!("{model} pulled");
+            if s.revision(model).as_deref() != Some(revision) {
+                detail.push_str(&format!("; revision {}", s.revision(model).as_deref().unwrap_or("?")));
+            }
+            Ok(Found::pass(detail).logs(ran.logs()))
+        })
+    }
+
+    /// The MLX copy of SmolVLM. 0.10.0 resized its images to the wrong size,
+    /// and MLX's shape error killed the process; its text chats went to the
+    /// model as empty turns.
+    fn mlx_vision(&mut self) {
+        let model = profile::MLX_VISION;
+        if !self.pull_mlx("mlx.vision-pull", "pull an MLX vision model", model, profile::MLX_VISION_REVISION, "pull-mlx-vision") {
+            return;
+        }
+        self.check("mlx.vision-image", "an MLX vision model names the colour in an image", |s| {
+            let image = s.red_circle()?;
+            let ran = s.run_main("run-mlx-vision", &["run", model, profile::IMAGE_PROMPT, "--image", &image, "--max-tokens", "8"], RUN_LIMIT)?;
+            Ok(expect_answer(&ran, profile::IMAGE_ANSWER))
+        });
+        self.check("mlx.vision-text", "an MLX vision model answers a text chat", |s| {
+            let ran = s.run_main("run-mlx-vision-text", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", "8"], RUN_LIMIT)?;
+            Ok(expect_answer(&ran, profile::CAPITAL_ANSWER))
+        });
     }
 
     /// Leaves in `broken` what `run` and `list` said about the broken model.
