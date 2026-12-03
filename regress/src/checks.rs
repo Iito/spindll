@@ -755,6 +755,7 @@ impl Suite {
         }
 
         self.mlx_vision();
+        self.mlx_stop_token();
     }
 
     /// Pull MLX `model` as check `id`, noting a revision other than the one
@@ -789,6 +790,24 @@ impl Suite {
         self.check("mlx.vision-text", "an MLX vision model answers a text chat", |s| {
             let ran = s.run_main("run-mlx-vision-text", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", "8"], RUN_LIMIT)?;
             Ok(expect_answer(&ran, profile::CAPITAL_ANSWER))
+        });
+    }
+
+    /// gemma-3 ends its turn with `<end_of_turn>`, which its MLX config.json
+    /// doesn't name as a stop token. 0.10.0 printed it and talked on to
+    /// max_tokens.
+    fn mlx_stop_token(&mut self) {
+        let model = profile::MLX_STOP;
+        if !self.pull_mlx("mlx.stop-pull", "pull an MLX model whose turn ends in its own token", model, profile::MLX_STOP_REVISION, "pull-mlx-stop") {
+            return;
+        }
+        self.check("mlx.stop-token", "an MLX chat stops at the end of its turn", |s| {
+            let max = STOP_MAX.to_string();
+            let ran = s.run_main("run-mlx-stop", &["run", model, profile::CAPITAL_PROMPT, "--max-tokens", &max], RUN_LIMIT)?;
+            if !ran.ok() {
+                return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+            }
+            Ok(verdict(stop_verdict(&proc::answer(&ran.stdout), proc::generation(&ran.text()), STOP_MAX), ran.logs()))
         });
     }
 
@@ -950,6 +969,26 @@ fn speed_verdict(warm: &Timed, floor: f64) -> Found {
     let detail = format!("{tok_s:.0} tokens/s ({} tokens in {ms} ms), floor {floor}", warm.tokens);
     let metrics = json!({"tok_s": (tok_s * 10.0).round() / 10.0, "completion_tokens": warm.tokens, "elapsed_ms": ms});
     if tok_s >= floor { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
+}
+
+/// Room for the one-word answer many times over, so a reply that reaches it
+/// didn't stop at the end of its turn.
+const STOP_MAX: u64 = 32;
+
+/// A reply that ended its turn: it answers, prints no end-of-turn marker, and
+/// stops short of `max` tokens.
+fn stop_verdict(reply: &str, generation: Option<proc::Generation>, max: u64) -> std::result::Result<String, String> {
+    if reply.contains("<end_of_turn>") {
+        return Err(format!("printed <end_of_turn>: {:?}", short(reply)));
+    }
+    if !reply.to_lowercase().contains(profile::CAPITAL_ANSWER) {
+        return Err(format!("expected {:?}, got {:?}", profile::CAPITAL_ANSWER, short(reply)));
+    }
+    match generation {
+        None => Err("no \"generation complete\" line".into()),
+        Some(g) if g.completion_tokens >= max => Err(format!("ran to max_tokens ({max}): {:?}", short(reply))),
+        Some(g) => Ok(format!("said {:?} in {} tokens", short(reply), g.completion_tokens)),
+    }
 }
 
 /// `Err` with the reason when `path` isn't a readable GGUF.
@@ -1117,6 +1156,18 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
         assert_eq!(speed_verdict(&timed(400, 64), 150.0).outcome, Outcome::Pass); // 160 tokens/s
         assert_eq!(speed_verdict(&timed(500, 64), 150.0).outcome, Outcome::Fail); // 128 tokens/s
         assert_eq!(speed_verdict(&timed(100, 0), 5.0).outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn a_reply_that_talks_past_its_turn_fails() {
+        let tokens = |n| Some(proc::Generation { prompt_tokens: 0, completion_tokens: n, elapsed_ms: 100 });
+        assert!(stop_verdict("Paris", tokens(1), STOP_MAX).is_ok());
+        // 0.10.0 with gemma-3-1b on MLX.
+        let printed = "Paris<end_of_turn><end_of_turn>people tried and true.<end_of_turn>";
+        assert!(stop_verdict(printed, tokens(32), STOP_MAX).unwrap_err().contains("<end_of_turn>"));
+        assert!(stop_verdict("Paris, and then more words", tokens(32), STOP_MAX).unwrap_err().contains("max_tokens"));
+        assert!(stop_verdict("London", tokens(2), STOP_MAX).unwrap_err().contains("expected"));
+        assert!(stop_verdict("Paris", None, STOP_MAX).is_err());
     }
 
     #[test]

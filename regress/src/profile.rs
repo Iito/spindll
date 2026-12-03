@@ -129,6 +129,11 @@ pub const MLX_REVISION: &str = "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3";
 pub const MLX_VISION: &str = "mlx-community/SmolVLM-256M-Instruct-4bit";
 pub const MLX_VISION_REVISION: &str = "69cb5195f414ceb6398c5581254673d2c6c8d0d8";
 
+/// A model that ends its turn with `<end_of_turn>`, which its config.json
+/// doesn't name as a stop token: 770 MB.
+pub const MLX_STOP: &str = "mlx-community/gemma-3-1b-it-4bit";
+pub const MLX_STOP_REVISION: &str = "2d44e83dc9e80843d22fb941d3d699a0b1351aa6";
+
 /// The smallest chat model in the Ollama library: 92 MB. Ollama pulls land in
 /// spindll's own store, so every run downloads it again.
 pub const OLLAMA_TEXT: &str = "smollm:135m";
