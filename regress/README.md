@@ -58,7 +58,7 @@ failed.
 | `run` | a one-shot run answers correctly; the model runs on the expected device with every layer on the GPU |
 | `vision` | pull a vision model and its projector; it names the colour in an image; `--quant` matches a quant whatever its case; `rm` refuses a name that matches two quants; `list` gives each quant a name `rm` accepts; removing one quant leaves vision working for the other |
 | `server` | `serve` answers `/health` and writes its lockfile; its first chat after loading is not much slower than the next, and a warm chat meets the speed floor; it listens on this machine only unless `--host` says otherwise, and answers only pages and host names on this machine; `/v1/models` lists the model once; `/v1/chat/completions`, plain and streamed; a reply cut at `max_tokens` reports `length` and counts every token; `/v1/messages`; `/v1/responses`; `/models/{id}/unload` and `/load` swap the model out and back; the server stops cleanly on SIGTERM and removes its lockfile |
-| `mlx` | the same, for an MLX model, plus a prompt-cache hit giving the same reply as a cold run, and a model whose files are gone saying what fixes it and being repaired by a re-pull; the MLX copy of SmolVLM names the colour in an image and answers a text chat (`mac-mlx` only) |
+| `mlx` | the same, for an MLX model, plus a prompt-cache hit giving the same reply as a cold run, and a model whose files are gone saying what fixes it and being repaired by a re-pull; the MLX copy of SmolVLM names the colour in an image and answers a text chat; gemma-3 stops at the end of its turn (`mac-mlx` only) |
 | `cleanup` | `rm` deletes the store entry and keeps the HuggingFace download |
 
 A last check confirms the real `~/.spindll/registry.json` and the server
