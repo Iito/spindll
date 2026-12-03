@@ -124,6 +124,11 @@ pub const VISION_REVISION: &str = "b9e4379657e1450d04d02eec8e345667265b0a00";
 pub const MLX_TEXT: &str = "mlx-community/Qwen2.5-0.5B-Instruct-4bit";
 pub const MLX_REVISION: &str = "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3";
 
+/// The copy of SmolVLM `pull` picks on a Mac: 150 MB. Its vision tower takes
+/// 512 px images, and its chat template wants message text as typed parts.
+pub const MLX_VISION: &str = "mlx-community/SmolVLM-256M-Instruct-4bit";
+pub const MLX_VISION_REVISION: &str = "69cb5195f414ceb6398c5581254673d2c6c8d0d8";
+
 /// The smallest chat model in the Ollama library: 92 MB. Ollama pulls land in
 /// spindll's own store, so every run downloads it again.
 pub const OLLAMA_TEXT: &str = "smollm:135m";
