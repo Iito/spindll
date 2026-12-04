@@ -114,10 +114,12 @@ impl Spindll {
         })
     }
 
-    /// Start `spindll serve <args>` in `sandbox`, on the given ports.
-    pub fn serve(&self, sandbox: &Sandbox, label: &str, model: &str, http: u16, grpc: u16) -> Result<Server> {
+    /// Start `spindll serve <model>` in `sandbox`, on the given ports, with
+    /// `extra` flags after the ports.
+    pub fn serve(&self, sandbox: &Sandbox, label: &str, model: &str, http: u16, grpc: u16, extra: &[&str]) -> Result<Server> {
         let (http_port, grpc_port) = (http.to_string(), grpc.to_string());
-        let args = ["serve", model, "--port", &grpc_port, "--http-port", &http_port];
+        let mut args = vec!["serve", model, "--port", &grpc_port, "--http-port", &http_port];
+        args.extend_from_slice(extra);
         let (out, err) = self.log_paths(label, &args)?;
         let child = self
             .command(sandbox, &args, &out, &err)?

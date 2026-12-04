@@ -489,12 +489,17 @@ impl Suite {
     // ---- server ------------------------------------------------------------
 
     fn start_server(&mut self, id: &str, model: &str, label: &str) -> Option<Server> {
+        self.start_server_with(id, &format!("serve {model} and answer /health"), model, label, &[])
+    }
+
+    /// [`Self::start_server`], with `extra` flags for `serve`.
+    fn start_server_with(&mut self, id: &str, title: &str, model: &str, label: &str, extra: &[&str]) -> Option<Server> {
         let mut server = None;
-        self.check(id, &format!("serve {model} and answer /health"), |s| {
+        self.check(id, title, |s| {
             let (http_port, grpc_port) = (http::free_port()?, http::free_port()?);
             s.main()?;
             let sandbox = s.main.as_ref().expect("created above");
-            let mut started = s.spindll.serve(sandbox, label, model, http_port, grpc_port)?;
+            let mut started = s.spindll.serve(sandbox, label, model, http_port, grpc_port, extra)?;
             let ready = started.wait_ready(&s.client, SERVER_READY_LIMIT);
             let logs = started.logs();
             let lockfile = sandbox.lockfile();
@@ -644,6 +649,43 @@ impl Suite {
                 Some(status) if !status.success() => Found::fail(format!("exited with {status}")),
                 Some(_) if lockfile.exists() => Found::fail("the lockfile outlived the server"),
                 Some(_) => Found::pass("exited 0 and removed its lockfile"),
+            }
+            .logs(server.logs()))
+        });
+        server.stop();
+        self.batch_checks();
+    }
+
+    /// `serve --batch-slots 2`. 0.10.0 gave its batch context one llama.cpp
+    /// sequence, so two chats at once both failed with HTTP 500, and the
+    /// server aborted on a signal (exit 134 on a Mac).
+    fn batch_checks(&mut self) {
+        let model = profile::TEXT.repo;
+        let title = "serve with --batch-slots 2 and answer /health";
+        let Some(mut server) = self.start_server_with("server.batch-start", title, model, "serve-batch", &["--batch-slots", "2"]) else {
+            return;
+        };
+        let url = format!("{}/v1/chat/completions", server.base());
+        self.check("server.batch-overlap", "two chats at once on two batch slots both answer", |s| {
+            let ask = |prompt: &str| {
+                let body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 32});
+                http::post_json(&s.client, &url, &body)
+            };
+            let (a, b) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| ask(profile::LONG_PROMPT));
+                let b = scope.spawn(|| ask("Name the planets of the solar system in order."));
+                (a.join().expect("request thread"), b.join().expect("request thread"))
+            });
+            Ok(verdict(overlap_verdict(a?, b?), server.logs()))
+        });
+        self.check("server.batch-shutdown", "a server with batch slots stops cleanly on a signal", |_| {
+            if cfg!(windows) {
+                return Ok(Found::skip("no Ctrl-C signal can be sent to a console program from outside on Windows"));
+            }
+            Ok(match server.interrupt(Duration::from_secs(30))? {
+                None => Found::fail("still running 30 s after SIGTERM"),
+                Some(status) if !status.success() => Found::fail(format!("exited with {status}")),
+                Some(_) => Found::pass("exited 0"),
             }
             .logs(server.logs()))
         });
@@ -971,6 +1013,19 @@ fn speed_verdict(warm: &Timed, floor: f64) -> Found {
     if tok_s >= floor { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
 }
 
+/// Two replies that both came back 200 with text.
+fn overlap_verdict(a: (u16, Value), b: (u16, Value)) -> std::result::Result<String, String> {
+    let said = |(status, reply): &(u16, Value)| match (status, http::chat_text(reply)) {
+        (200, Some(text)) if !text.is_empty() => Ok(text),
+        (200, _) => Err("HTTP 200 with no text".to_string()),
+        (code, _) => Err(format!("HTTP {code}: {}", short(reply["error"]["message"].as_str().unwrap_or("")))),
+    };
+    match (said(&a), said(&b)) {
+        (Ok(x), Ok(y)) => Ok(format!("both answered: {:?} and {:?}", short(&x), short(&y))),
+        (x, y) => Err(format!("first: {}; second: {}", x.unwrap_or_else(|e| e), y.unwrap_or_else(|e| e))),
+    }
+}
+
 /// Room for the one-word answer many times over, so a reply that reaches it
 /// didn't stop at the end of its turn.
 const STOP_MAX: u64 = 32;
@@ -1156,6 +1211,16 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
         assert_eq!(speed_verdict(&timed(400, 64), 150.0).outcome, Outcome::Pass); // 160 tokens/s
         assert_eq!(speed_verdict(&timed(500, 64), 150.0).outcome, Outcome::Fail); // 128 tokens/s
         assert_eq!(speed_verdict(&timed(100, 0), 5.0).outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn both_overlapping_chats_must_answer() {
+        let ok = (200, json!({"choices": [{"message": {"content": "1, 2, 3"}}]}));
+        let refused = (500, json!({"error": {"message": "decode error: Decode Error -1: n_tokens == 0"}}));
+        assert!(overlap_verdict(ok.clone(), ok.clone()).is_ok());
+        let why = overlap_verdict(ok, refused.clone()).unwrap_err();
+        assert!(why.contains("HTTP 500") && why.contains("n_tokens == 0"), "{why}");
+        assert!(overlap_verdict(refused.clone(), refused).is_err());
     }
 
     #[test]
