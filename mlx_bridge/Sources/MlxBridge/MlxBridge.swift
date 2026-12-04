@@ -1352,47 +1352,56 @@ public func mlxChatGenerateVision(
             var generated: Int32 = 0
             fputs("[mlx-bridge] userInput has \(userInput.images.count) image(s)\n", stderr)
             try await state.container.perform(nonSendable: userInput) { context, input in
-                fputs("[mlx-bridge] preparing input with processor: \(type(of: context.processor))\n", stderr)
-                let lmInput = try await context.processor.prepare(input: input)
-                let hasImage = lmInput.image != nil
-                if let img = lmInput.image {
-                    let shape = img.pixels.shape
-                    let mean = img.pixels.mean().item(Float.self)
-                    let minVal = img.pixels.min().item(Float.self)
-                    let maxVal = img.pixels.max().item(Float.self)
-                    fputs("[mlx-bridge] lmInput: tokens=\(lmInput.text.tokens.count) image shape=\(shape) mean=\(mean) min=\(minVal) max=\(maxVal)\n", stderr)
-                } else {
-                    fputs("[mlx-bridge] lmInput: tokens=\(lmInput.text.tokens.count) hasImage=false\n", stderr)
-                }
-                var iterator = try TokenIterator(
-                    input: lmInput,
-                    model: context.model,
-                    parameters: params
-                )
-                var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
-                let stopTokenIds = state.stopTokenIds
+                // An MLX error (a shape a vision tower can't take, say) calls
+                // fatalError and takes the whole process down unless a handler
+                // is installed. withError collects it instead, and each check()
+                // turns it into a Swift error this request fails with, before
+                // anything reads a result the failed op left empty.
+                try await withError { mlxError in
+                    fputs("[mlx-bridge] preparing input with processor: \(type(of: context.processor))\n", stderr)
+                    let lmInput = try await context.processor.prepare(input: input)
+                    try mlxError.check()
+                    if let img = lmInput.image {
+                        let shape = img.pixels.shape
+                        let mean = img.pixels.mean().item(Float.self)
+                        let minVal = img.pixels.min().item(Float.self)
+                        let maxVal = img.pixels.max().item(Float.self)
+                        fputs("[mlx-bridge] lmInput: tokens=\(lmInput.text.tokens.size) image shape=\(shape) mean=\(mean) min=\(minVal) max=\(maxVal)\n", stderr)
+                    } else {
+                        fputs("[mlx-bridge] lmInput: tokens=\(lmInput.text.tokens.size) hasImage=false\n", stderr)
+                    }
+                    var iterator = try TokenIterator(
+                        input: lmInput,
+                        model: context.model,
+                        parameters: params
+                    )
+                    try mlxError.check()
+                    var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
+                    let stopTokenIds = state.stopTokenIds
 
-                var cancelled = false
-                while let tokenId = iterator.next() {
-                    if stopTokenIds.contains(tokenId) { break }
-                    generated += 1
-                    detokenizer.append(token: tokenId)
-                    if let chunk = detokenizer.next() {
-                        let shouldContinue = chunk.withCString { ptr in
-                            callback(ptr, callbackCtx)
-                        }
-                        if shouldContinue == 0 {
-                            cancelled = true
-                            break
+                    var cancelled = false
+                    while let tokenId = iterator.next() {
+                        try mlxError.check()
+                        if stopTokenIds.contains(tokenId) { break }
+                        generated += 1
+                        detokenizer.append(token: tokenId)
+                        if let chunk = detokenizer.next() {
+                            let shouldContinue = chunk.withCString { ptr in
+                                callback(ptr, callbackCtx)
+                            }
+                            if shouldContinue == 0 {
+                                cancelled = true
+                                break
+                            }
                         }
                     }
-                }
 
-                if !cancelled, let chunk = detokenizer.finish() {
-                    _ = chunk.withCString { ptr in callback(ptr, callbackCtx) }
-                }
+                    if !cancelled, let chunk = detokenizer.finish() {
+                        _ = chunk.withCString { ptr in callback(ptr, callbackCtx) }
+                    }
 
-                Stream.defaultStream.synchronize()
+                    Stream.defaultStream.synchronize()
+                }
             }
             box.value = generated
         } catch {
