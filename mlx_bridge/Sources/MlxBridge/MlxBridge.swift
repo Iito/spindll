@@ -581,6 +581,43 @@ private func stopTokenIds(_ container: ModelContainer, modelDirectory: URL) asyn
     }
 }
 
+/// mlx-swift-lm maps `Idefics3Processor`, the processor SmolVLM repos declare,
+/// to one that resizes every image to 384 px and puts a single image token in
+/// the bare user text. SmolVLM-256M and -500M encode 512 px images, so their
+/// vision tower fails a shape check and MLX aborts the process; no SmolVLM gets
+/// the image tokens or the chat template its model expects. The library's
+/// SmolVLM2 processor does this model family right (it reads the size from
+/// `max_image_size`, tiles large images, and renders the template), so
+/// Idefics3 configs go to it. The older processor stays for a config without
+/// `max_image_size`.
+private func registerIdefics3Processor() async {
+    await VLMProcessorTypeRegistry.shared.registerProcessorType("Idefics3Processor") {
+        data, tokenizer in
+        if let config = smolVLMProcessorConfiguration(data) {
+            return SmolVLMProcessor(config, tokenizer: tokenizer)
+        }
+        let decoder = JSONDecoder()
+        decoder.allowsJSON5 = true
+        let config = try decoder.decode(Idefics3ProcessorConfiguration.self, from: data)
+        return Idefics3Processor(config, tokenizer: tokenizer)
+    }
+}
+
+/// An Idefics3 preprocessor config read as the SmolVLM2 processor's, or nil
+/// when it has no `max_image_size`. SmolVLM v1 configs have no
+/// `video_sampling`, which that processor requires; SmolVLM2's values fill it
+/// in, and go unused, since spindll sends it images only.
+private func smolVLMProcessorConfiguration(_ data: Data) -> SmolVLMProcessorConfiguration? {
+    guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          object["max_image_size"] != nil
+    else { return nil }
+    if object["video_sampling"] == nil {
+        object["video_sampling"] = ["fps": 1, "max_frames": 64]
+    }
+    guard let patched = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+    return try? JSONDecoder().decode(SmolVLMProcessorConfiguration.self, from: patched)
+}
+
 // ---------------------------------------------------------------------------
 // mlx_model_load
 // ---------------------------------------------------------------------------
@@ -626,6 +663,7 @@ public func mlxModelLoad(_ path: UnsafePointer<CChar>?) -> UnsafeMutableRawPoint
     let cacheNamespace = "\(modelDigest)-\(kvScheme ?? "f16")"
 
     Task {
+        await registerIdefics3Processor()
         // Try VLM first — covers vision-language models (Qwen2.5-VL, Gemma3, etc.)
         // plus text-only models registered in VLMTypeRegistry (Qwen3.5, etc.).
         do {
