@@ -439,14 +439,27 @@ pub fn generate_streaming_cached(
 
     // On cache miss, encode_prompt already decoded the full prompt batch and
     // logits sit at index tokens.len()-1.  On cache hit, restored state has
-    // no logits so we re-eval the last prompt token in a fresh batch.
+    // no logits so we re-eval the last prompt token in a fresh batch. That
+    // means cutting the token back first, and llama.cpp refuses to roll a
+    // recurrent or hybrid model's state back one token: then the prompt is
+    // read in full, as on a miss.
+    let mut reread = false;
     let mut logit_idx = if cache_hit {
         let last_pos = (tokens.len() - 1) as u32;
-        ctx.clear_kv_cache_seq(Some(0), Some(last_pos), Some(last_pos + 1))
+        let cut = ctx
+            .clear_kv_cache_seq(Some(0), Some(last_pos), Some(last_pos + 1))
             .map_err(|e| anyhow::anyhow!("failed to clear last KV position: {e}"))?;
-        batch.add(tokens[tokens.len() - 1], n_cur - 1, &[0], true)?;
-        ctx.decode(&mut batch)?;
-        0
+        if cut {
+            batch.add(tokens[tokens.len() - 1], n_cur - 1, &[0], true)?;
+            ctx.decode(&mut batch)?;
+            0
+        } else {
+            tracing::debug!("kv cache: the model can't cut its state back one token; reading the prompt in full");
+            ctx.clear_kv_cache();
+            encode_prompt(model, ctx, &tokens)?;
+            reread = true;
+            tokens.len() as i32 - 1
+        }
     } else {
         tokens.len() as i32 - 1
     };
@@ -480,7 +493,7 @@ pub fn generate_streaming_cached(
     Ok(GenerateResult {
         prompt_tokens: prompt_token_count_result,
         completion_tokens,
-        cache_hit,
+        cache_hit: cache_hit && !reread,
     })
 }
 
@@ -550,6 +563,44 @@ mod kv_restore_tests {
         assert!(second_hit, "the second run must hit the RAM tier");
         assert!(!first.is_empty());
         assert_eq!(first, second, "a restored state must generate what a prefill does");
+    }
+
+    /// A hybrid model (attention plus short convolutions), whose state
+    /// can't be rolled back one token.
+    fn hybrid_model() -> LlamaModel {
+        let path = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/LiquidAI/LFM2-350M-GGUF/LFM2-350M-Q4_K_M.gguf");
+        assert!(path.exists(), "model not found: {} (spindll pull LiquidAI/LFM2-350M-GGUF)", path.display());
+        LlamaModel::load_from_file(shared_backend(), &path, &LlamaModelParams::default()).unwrap()
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_hybrid_model_answers_a_cached_prompt_again() {
+        let model = hybrid_model();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = KvCache::with_dir(dir.path().to_path_buf(), 1 << 30);
+        let ram = KvRamCache::new(1 << 30);
+        let params = GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() };
+        let prompt = "You answer geography questions with the name of one city.\nQ: What is the capital of France?\nA:";
+
+        let run = || {
+            let mut ctx = context(&model, 512);
+            let mut out = String::new();
+            let result = generate_streaming_cached(
+                &model, &mut ctx, prompt, &params, "h", "d", &disk, Some(&ram), None,
+                |piece| { out.push_str(piece); true },
+            );
+            (result.map(|r| r.cache_hit), out)
+        };
+        let (first, cold) = run();
+        let (second, warm) = run();
+
+        assert!(!first.unwrap(), "the first run must miss");
+        let second = second.expect("a cached prompt must not fail on a hybrid model");
+        assert!(!second, "a prompt read in full again isn't a cache hit");
+        assert!(cold.contains("Paris"), "said {cold:?}");
+        assert_eq!(warm, cold);
     }
 
     #[test]
