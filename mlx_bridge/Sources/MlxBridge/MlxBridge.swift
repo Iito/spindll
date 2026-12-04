@@ -489,14 +489,19 @@ private final class ModelState: @unchecked Sendable {
     let kvScheme: String?
     /// Token ids that end generation (`stopTokenIds(_:modelDirectory:)`).
     let stopTokenIds: Set<Int>
+    /// True when the chat template only shows message text given as typed
+    /// parts (`templateNeedsContentParts`).
+    let contentParts: Bool
     init(_ container: ModelContainer, modelDigest: String, isVLM: Bool = false,
-         hasChatTemplate: Bool = true, kvScheme: String?, stopTokenIds: Set<Int>) {
+         hasChatTemplate: Bool = true, kvScheme: String?, stopTokenIds: Set<Int>,
+         contentParts: Bool) {
         self.container = container
         self.promptCache = PromptCache(modelDigest: modelDigest)
         self.isVLM = isVLM
         self.hasChatTemplate = hasChatTemplate
         self.kvScheme = kvScheme
         self.stopTokenIds = stopTokenIds
+        self.contentParts = contentParts
     }
 }
 
@@ -675,7 +680,8 @@ public func mlxModelLoad(_ path: UnsafePointer<CChar>?) -> UnsafeMutableRawPoint
             if !hasTemplate { warnMissingChatTemplate(modelPath: modelPath, isVLM: true) }
             box.value = ModelState(container, modelDigest: cacheNamespace, isVLM: true,
                                    hasChatTemplate: hasTemplate, kvScheme: kvScheme,
-                                   stopTokenIds: await stopTokenIds(container, modelDirectory: url))
+                                   stopTokenIds: await stopTokenIds(container, modelDirectory: url),
+                                   contentParts: await templateNeedsContentParts(container))
         } catch {
             // Fall back to LLM for text-only architectures.
             do {
@@ -687,7 +693,8 @@ public func mlxModelLoad(_ path: UnsafePointer<CChar>?) -> UnsafeMutableRawPoint
                 if !hasTemplate { warnMissingChatTemplate(modelPath: modelPath, isVLM: false) }
                 box.value = ModelState(container, modelDigest: cacheNamespace, isVLM: false,
                                        hasChatTemplate: hasTemplate, kvScheme: kvScheme,
-                                       stopTokenIds: await stopTokenIds(container, modelDirectory: url))
+                                       stopTokenIds: await stopTokenIds(container, modelDirectory: url),
+                                       contentParts: await templateNeedsContentParts(container))
             } catch {
                 // box.value stays nil; Rust side receives NULL
             }
@@ -859,13 +866,41 @@ private func decodeTools(_ toolsJson: UnsafePointer<CChar>?) -> [[String: any Se
     return tools.isEmpty ? nil : tools
 }
 
+/// True when the chat template drops a message whose content is a plain string
+/// but shows one whose content is a list of typed parts. SmolVLM's template
+/// loops over `content` looking for `{"type": "text"}` items, so a string
+/// renders as an empty turn and the model never sees the question.
+private func templateNeedsContentParts(_ container: ModelContainer) async -> Bool {
+    let marker = "spindll-template-probe"
+    return (try? await container.perform(nonSendable: ()) { context, _ in
+        let plain = try context.tokenizer.applyChatTemplate(
+            messages: [["role": "user", "content": marker]], tools: nil)
+        if context.tokenizer.decode(tokenIds: plain).contains(marker) { return false }
+        let parts = try context.tokenizer.applyChatTemplate(
+            messages: [["role": "user", "content": [["type": "text", "text": marker]]]],
+            tools: nil)
+        return context.tokenizer.decode(tokenIds: parts).contains(marker)
+    }) ?? false
+}
+
+/// Render `messages` through the model's chat template, or ChatML when it has
+/// none. With `contentParts` (see `templateNeedsContentParts`), each message's
+/// text goes in as a single `{"type": "text"}` part.
 private func applyChatTemplateWithFallback(
     tokenizer: any MLXLMCommon.Tokenizer,
     messages: [[String: String]],
-    tools: [[String: any Sendable]]?
+    tools: [[String: any Sendable]]?,
+    contentParts: Bool
 ) throws -> [Int] {
+    let templateMessages: [[String: any Sendable]] = messages.map { message in
+        var rendered: [String: any Sendable] = message
+        if contentParts, let content = message["content"] {
+            rendered["content"] = [["type": "text", "text": content]]
+        }
+        return rendered
+    }
     do {
-        return try tokenizer.applyChatTemplate(messages: messages, tools: tools)
+        return try tokenizer.applyChatTemplate(messages: templateMessages, tools: tools)
     } catch is MLXLMCommon.TokenizerError {
         fputs("[mlx-bridge] model has no chat template, using ChatML fallback " +
               "(re-pull to fetch chat_template.jinja if the repo ships one)\n", stderr)
@@ -999,7 +1034,8 @@ public func mlxChatGenerate(
             try await state.container.perform(nonSendable: messages) { context, msgs in
                 // Apply the chat template once → token IDs. No decode → encode round-trip.
                 let rawIds  = try applyChatTemplateWithFallback(
-                    tokenizer: context.tokenizer, messages: msgs, tools: tools)
+                    tokenizer: context.tokenizer, messages: msgs, tools: tools,
+                    contentParts: state.contentParts)
                 let tokenIds = rawIds.map { Int32($0) }
 
                 // --- Prompt KV cache (prefix reuse) ---
@@ -1461,7 +1497,8 @@ public func mlxApplyChatTemplate(
                 // tokenizer (the MLX path then re-tokenizes via UserInput).
                 // add_generation_prompt is on by default in swift-transformers.
                 let ids = try applyChatTemplateWithFallback(
-                    tokenizer: context.tokenizer, messages: messages, tools: tools)
+                    tokenizer: context.tokenizer, messages: messages, tools: tools,
+                    contentParts: state.contentParts)
                 box.value = context.tokenizer.decode(tokenIds: ids)
             }
         } catch {
