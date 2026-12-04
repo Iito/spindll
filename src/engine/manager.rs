@@ -1757,3 +1757,42 @@ mod tests {
         assert_eq!(mgr.effective_budget(), 8_000_000_000);
     }
 }
+
+#[cfg(test)]
+mod batch_slot_tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn two_requests_at_once_both_finish_on_two_batch_slots() {
+        let path = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        assert!(path.exists(), "model not found: {}", path.display());
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.set_batch_slots(2);
+        mgr.load_model("m", &path, None).unwrap();
+        let mgr = mgr.into_arc();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let ask = |prompt: &'static str| {
+            let (mgr, start) = (Arc::clone(&mgr), Arc::clone(&start));
+            std::thread::spawn(move || {
+                let params = GenerateParams { max_tokens: 32, temperature: 0.0, ..Default::default() };
+                let mut text = String::new();
+                start.wait();
+                let stats = mgr.generate("m", prompt, &params, None, |p| {
+                    text.push_str(p);
+                    true
+                });
+                (stats.map(|s| s.completion_tokens), text)
+            })
+        };
+        let a = ask("Count from 1 to 30, separated by commas:");
+        let b = ask("The planets of the solar system, in order from the Sun, are");
+        for (result, text) in [a.join().unwrap(), b.join().unwrap()] {
+            let tokens = result.expect("a request on a batch slot failed");
+            assert!(tokens > 0 && !text.is_empty());
+        }
+        // Dropping the manager joins the scheduler thread, freeing its context.
+        drop(Arc::into_inner(mgr).expect("no other handle to the manager"));
+    }
+}

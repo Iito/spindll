@@ -70,9 +70,12 @@ impl BatchScheduler {
         max_sequences: usize,
         request_rx: mpsc::Receiver<BatchRequest>,
     ) -> anyhow::Result<()> {
+        // One llama.cpp sequence per slot: with the default of one, decode
+        // refused every batch holding a second request.
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(n_ctx))
-            .with_n_batch(n_ctx);
+            .with_n_batch(n_ctx)
+            .with_n_seq_max(max_sequences.max(1) as u32);
         let mut ctx = model
             .new_context(backend, ctx_params)
             .map_err(|e| anyhow::anyhow!("failed to create batch context: {e}"))?;
