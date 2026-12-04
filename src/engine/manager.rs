@@ -129,6 +129,9 @@ pub struct ModelManager {
     /// Set by [`ModelManager::into_arc`]; required for idle-reload watchers.
     weak_self: OnceLock<Weak<ModelManager>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// The batch schedulers' threads, joined when the manager drops (see its
+    /// `Drop`).
+    batch_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 fn scheduler_weight_bytes(format: &ModelFormat, model_weight: u64, batch_slots: usize) -> u64 {
@@ -206,6 +209,7 @@ impl ModelManager {
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
+            batch_threads: Mutex::new(Vec::new()),
         })
     }
 
@@ -227,6 +231,7 @@ impl ModelManager {
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
+            batch_threads: Mutex::new(Vec::new()),
         }
     }
 
@@ -483,7 +488,7 @@ impl ModelManager {
             let sched_model = LlamaModel::load_from_file(sched_backend, path, &sched_params)
                 .map_err(|e| anyhow::anyhow!("failed to load scheduler model: {e}"))?;
 
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name(format!("batch-{model_name}"))
                 .spawn(move || {
                     if let Err(e) =
@@ -492,6 +497,10 @@ impl ModelManager {
                         tracing::error!(model = model_name, "batch scheduler exited: {e}");
                     }
                 })?;
+            let mut threads = self.batch_threads.lock().unwrap();
+            // A scheduler whose model was unloaded has ended on its own.
+            threads.retain(|t| !t.is_finished());
+            threads.push(thread);
 
             tracing::info!(name, slots = max_seq, "batch scheduler started");
             Some(tx)
@@ -1180,6 +1189,22 @@ fn ensure_mlx_metallib() -> bool {
         Err(e) => {
             tracing::warn!(error = %e, "cannot write mlx.metallib next to binary");
             false
+        }
+    }
+}
+
+impl Drop for ModelManager {
+    /// Free every model before returning, the batch schedulers' contexts
+    /// included. A scheduler runs on its own thread until its model's request
+    /// channel closes, so without the join a server stopping on a signal
+    /// exited with that context still alive, and ggml-metal's teardown
+    /// aborted the process.
+    fn drop(&mut self) {
+        let models = self.models.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        models.clear();
+        let threads = self.batch_threads.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for thread in threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }
