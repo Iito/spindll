@@ -75,6 +75,17 @@ MLX models don't use the manager's KV cache. The Swift bridge keeps its own prom
 
 `spindll serve` sets both from `--kv-ram-cache`, `--kv-cache` and `--kv-scheme`.
 
+### Shipping MLX in an app
+
+MLX's GPU kernels live in a Metal library, `mlx.metallib`, which MLX loads from next to the running executable or from `Resources/` beside it. `ModelManager::new` writes the copy built into your binary there when the file is missing or a different size, and leaves the MLX backend out, with a warning, when it can't write it, as inside a read-only app bundle or disk image. An app that ships that way should put the library in its bundle when it packages itself. `mlx_swift::metallib()` returns its bytes:
+
+```rust
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+std::fs::write(bundle_macos_dir.join("mlx.metallib"), spindll::backend::mlx_swift::metallib())?;
+```
+
+The build also leaves a copy next to the binary in Cargo's target directory (`target/release/mlx.metallib`), unless `build.build-dir` moves Cargo's build files elsewhere.
+
 ### LoadOptions and eviction priority
 
 For fine-grained control over model lifecycle, use `load_model_with_options` instead of `load_model_with_digest`:

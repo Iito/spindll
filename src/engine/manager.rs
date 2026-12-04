@@ -1141,9 +1141,6 @@ async fn reload_watcher(weak: Weak<ModelManager>, spec: PendingReload) {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "mlx"))]
-static MLX_METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlx.metallib"));
-
 /// Ensure mlx.metallib is available next to the binary where MLX's
 /// `load_colocated_library("mlx")` expects it.
 ///
@@ -1159,11 +1156,12 @@ fn ensure_mlx_metallib() -> bool {
         None => return false,
     };
 
+    let metallib = crate::backend::mlx_swift::metallib();
     let sidecar = exe_dir.join("mlx.metallib");
     if sidecar.exists() {
         let up_to_date = sidecar
             .metadata()
-            .map(|m| m.len() == MLX_METALLIB_BYTES.len() as u64)
+            .map(|m| m.len() == metallib.len() as u64)
             .unwrap_or(false);
         if up_to_date {
             return true;
@@ -1174,7 +1172,7 @@ fn ensure_mlx_metallib() -> bool {
     }
 
     // Extract embedded copy next to binary.
-    match std::fs::write(&sidecar, MLX_METALLIB_BYTES) {
+    match std::fs::write(&sidecar, metallib) {
         Ok(_) => {
             tracing::info!("extracted mlx.metallib → {}", sidecar.display());
             true
