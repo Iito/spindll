@@ -112,17 +112,22 @@ fn build_mlx_bridge() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Destination of the compiled Metal library, next to the Rust binary.
-/// OUT_DIR = target/{profile}/build/spindll-{hash}/out  →  ../../.. = target/{profile}/
+/// Destination of the compiled Metal library, next to the Rust binary: the
+/// profile directory, which holds OUT_DIR's nearest `build` directory. Cargo
+/// up to 1.95 puts OUT_DIR at target/{profile}/build/spindll-{hash}/out, and
+/// Cargo 1.100 at target/{profile}/build/spindll/{hash}/out, so a fixed count
+/// of levels up lands in `build` under the newer one. A `build.build-dir` set
+/// outside the target directory moves this copy there too; the binary carries
+/// its own (`mlx_swift::metallib`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn metallib_dest_path() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let out_dir = std::env::var("OUT_DIR")?;
-    let bin_dir = std::path::Path::new(&out_dir)
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    let profile_dir = out_dir
         .ancestors()
-        .nth(3)
-        .ok_or("cannot derive bin dir from OUT_DIR")?
-        .to_path_buf();
-    Ok(bin_dir.join("mlx.metallib"))
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| format!("no build directory above OUT_DIR {}", out_dir.display()))?;
+    Ok(profile_dir.join("mlx.metallib"))
 }
 
 /// MLX's pre-generated shader tree, inside SwiftPM's checkout of mlx-swift.
