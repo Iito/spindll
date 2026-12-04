@@ -94,6 +94,26 @@ unsafe extern "C" {
 }
 
 // ---------------------------------------------------------------------------
+// The Metal library
+// ---------------------------------------------------------------------------
+
+static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlx.metallib"));
+
+/// The Metal library that holds MLX's GPU kernels (`mlx.metallib`), as built
+/// into this binary.
+///
+/// MLX loads it from next to the running executable, or from `Resources/`
+/// beside it. `ModelManager::new` writes this copy next to the executable when
+/// the file there is missing or a different size, and leaves MLX out when it
+/// can't, as in a read-only app bundle. An app that embeds spindll can write
+/// these bytes into its bundle when it packages itself, instead of copying
+/// `mlx.metallib` out of Cargo's target directory, which holds it next to the
+/// binary only while `build.build-dir` is left at its default.
+pub fn metallib() -> &'static [u8] {
+    METALLIB
+}
+
+// ---------------------------------------------------------------------------
 // Cache budget configuration
 // ---------------------------------------------------------------------------
 
@@ -755,5 +775,12 @@ mod tests {
         assert!(set_kv_scheme(Some("turbo\08v3")).is_err(), "interior NUL must be refused");
 
         assert!(set_kv_scheme(None).is_ok());
+    }
+
+    #[test]
+    fn metallib_is_a_metal_library() {
+        // Every compiled Metal library starts with these four bytes.
+        let head = &metallib()[..metallib().len().min(4)];
+        assert_eq!(head, b"MTLB", "not a Metal library");
     }
 }
