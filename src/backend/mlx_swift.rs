@@ -777,6 +777,41 @@ mod tests {
         assert!(set_kv_scheme(None).is_ok());
     }
 
+    /// A freed MLX model gives its memory back, as Metal counts it. MLX keeps
+    /// freed buffers in a cache, which held all of gemma-3-1b's 718 MiB after
+    /// its model was freed until the bridge cleared it.
+    #[test]
+    #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
+    fn a_freed_mlx_model_gives_its_memory_back() {
+        let path = std::env::var("SPINDLL_MLX_MODEL").expect("set SPINDLL_MLX_MODEL to an MLX model directory");
+        // MLX looks for its kernels next to the running binary, which for a
+        // test is target/<profile>/deps.
+        let sidecar = std::env::current_exe().expect("the test binary's path").with_file_name("mlx.metallib");
+        if !sidecar.exists() {
+            std::fs::write(&sidecar, metallib()).expect("writing mlx.metallib");
+        }
+        // What the process holds on the Metal device, as llama.cpp reads it:
+        // MLX's arrays count in it too.
+        let used = || -> u64 {
+            llama_cpp_2::list_llama_ggml_backend_devices()
+                .iter()
+                .filter(|d| d.device_type == llama_cpp_2::LlamaBackendDeviceType::Gpu)
+                .map(|d| (d.memory_total - d.memory_free) as u64)
+                .sum()
+        };
+        let before = used();
+        let engine = MlxSwiftEngine::load(Path::new(&path)).expect("the model loads");
+        let weights = engine.model_size_bytes;
+        let loaded = used();
+        let params = GenerateParams { max_tokens: 32, temperature: 0.0, ..Default::default() };
+        let messages = [("user".to_string(), "Name three colours.".to_string())];
+        engine.generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |_| true).expect("chat generates");
+        drop(engine);
+        let freed = used();
+        assert!(loaded - before >= weights * 9 / 10, "{} MiB on the GPU for {} MiB of weights", (loaded - before) >> 20, weights >> 20);
+        assert!(freed <= before + (16 << 20), "{} MiB still on the GPU after the model was freed", (freed - before) >> 20);
+    }
+
     #[test]
     fn metallib_is_a_metal_library() {
         // Every compiled Metal library starts with these four bytes.
