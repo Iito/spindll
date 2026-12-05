@@ -719,11 +719,15 @@ public func mlxModelIsVlm(_ handle: UnsafeMutableRawPointer?) -> Int32 {
 // mlx_model_free
 // ---------------------------------------------------------------------------
 
-/// Release the model and free memory. Safe to call with NULL.
+/// Release the model and free memory. Safe to call with NULL. MLX keeps the
+/// buffers of freed arrays in a cache for reuse, so a freed model's weights
+/// would stay allocated on the GPU, and in RAM, until other arrays took them:
+/// clearing the cache gives them back.
 @_cdecl("mlx_model_free")
 public func mlxModelFree(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
     Unmanaged<ModelState>.fromOpaque(handle).release()
+    Memory.clearCache()
 }
 
 // ---------------------------------------------------------------------------
