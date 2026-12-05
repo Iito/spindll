@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Unloading an MLX model gives its memory back** — MLX keeps the buffers of freed arrays in a cache for reuse, and spindll never cleared it. So unloading or evicting an MLX model freed none of its memory until other MLX arrays reused it, and a GGUF model loaded next, or any other program, had that much less: on a Mac, gemma-3-1b's 718 MiB were still allocated, on the GPU and so in RAM, after its model was freed. The bridge now clears MLX's cache when it frees a model, and the memory drops back to where it was before the load.
+
 ## [0.10.1] - 2026-12-05
 
 ### Fixed
