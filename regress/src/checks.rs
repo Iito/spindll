@@ -696,20 +696,19 @@ impl Suite {
     /// The chat checks that run against any served model, ids prefixed `group`.
     /// GGUF prompt prefix reuse. A second question under the same long
     /// system prompt should read only what it adds, and an exact repeat only
-    /// its last token, with the reply it gave before.
+    /// its last token, with the reply it gave before. A chat that another
+    /// chat replaced should pick up where it left off.
     fn prefix_checks(&mut self, base: &str, model: &str, logs: &[PathBuf]) {
         let url = format!("{base}/v1/chat/completions");
         let system = long_system_prompt();
-        let ask = |s: &Suite, question: &str| -> Result<Asked> {
-            let body = json!({
-                "model": model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
-                "temperature": 0,
-                "max_tokens": 16,
-            });
+        let send = |s: &Suite, messages: Value| -> Result<Asked> {
+            let body = json!({"model": model, "messages": messages, "temperature": 0, "max_tokens": 16});
             let started = Instant::now();
             let (status, reply) = http::post_json(&s.client, &url, &body)?;
             Ok(Asked { status, reply, elapsed: started.elapsed() })
+        };
+        let ask = |s: &Suite, question: &str| -> Result<Asked> {
+            send(s, json!([{"role": "system", "content": system}, {"role": "user", "content": question}]))
         };
         self.check("server.prefix-reuse", "a second question under the same system prompt reads only what it adds", |s| {
             let first = ask(s, profile::CAPITAL_PROMPT)?;
@@ -721,6 +720,24 @@ impl Suite {
             let before = ask(s, profile::CAPITAL_PROMPT)?;
             let again = ask(s, profile::CAPITAL_PROMPT)?;
             Ok(verdict(repeat_verdict(&before, &again), logs.to_vec()))
+        });
+        self.check("server.prefix-switch", "a chat that another chat replaced picks up where it left off", |s| {
+            let first = ask(s, profile::CAPITAL_PROMPT)?;
+            let other = send(s, json!([
+                {"role": "system", "content": other_system_prompt()},
+                {"role": "user", "content": "Name a metal. Answer with one word."},
+            ]))?;
+            if other.status != 200 {
+                return Ok(Found::fail(format!("the other chat got HTTP {}", other.status)).logs(logs.to_vec()));
+            }
+            let back = send(s, json!([
+                {"role": "system", "content": system},
+                {"role": "user", "content": profile::CAPITAL_PROMPT},
+                {"role": "assistant", "content": first.text()},
+                {"role": "user", "content": "What is the capital of Japan? Answer with one word."},
+            ]))?;
+            let metrics = json!({"other_ms": other.elapsed.as_millis() as u64, "back_ms": back.elapsed.as_millis() as u64});
+            Ok(verdict(reuse_verdict(&back, "tokyo"), logs.to_vec()).metrics(metrics))
         });
     }
 
@@ -1226,6 +1243,16 @@ fn long_system_prompt() -> String {
         prompt.push_str(&format!(
             "Note {i}: card {i} in the archive lists a city, a river and a year, and was checked twice before filing.\n"
         ));
+    }
+    prompt
+}
+
+/// About 1,200 tokens of other notes, for a chat that shares nothing with
+/// [`long_system_prompt`]'s past the chat template's opening.
+fn other_system_prompt() -> String {
+    let mut prompt = String::from("Reply with the name of one metal. Inventory sheet:\n");
+    for i in 1..=40 {
+        prompt.push_str(&format!("Shelf {i}: bin {i} holds bolts, washers and a spare hinge, counted every Monday.\n"));
     }
     prompt
 }
