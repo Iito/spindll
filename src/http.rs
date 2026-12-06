@@ -1784,7 +1784,7 @@ pub(crate) mod tests {
             for tok in &["Hello", " world"] {
                 if !on_token(tok) { break; }
             }
-            Ok(GenerateResult { prompt_tokens: 5, completion_tokens: 2, cache_hit: false })
+            Ok(GenerateResult { prompt_tokens: 5, completion_tokens: 2, cache_hit: false, cached_tokens: 0 })
         }
         fn apply_chat_template(&self, _: &[(String, String)], _: &[crate::engine::tools::ToolSpec], _: &crate::engine::tools::ToolChoice) -> anyhow::Result<String> { Ok("prompt".into()) }
         fn n_ctx(&self) -> u32 { 2048 }
@@ -1824,6 +1824,7 @@ pub(crate) mod tests {
                 prompt_tokens: 5,
                 completion_tokens: self.pieces.len() as u32,
                 cache_hit: false,
+                cached_tokens: 0,
             })
         }
         fn apply_chat_template(&self, _: &[(String, String)], _: &[crate::engine::tools::ToolSpec], _: &crate::engine::tools::ToolChoice) -> anyhow::Result<String> {

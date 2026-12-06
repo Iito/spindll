@@ -129,6 +129,13 @@ enum Commands {
         #[arg(long, conflicts_with = "kv_ram_cache")]
         no_kv_ram_cache: bool,
 
+        /// Don't keep GGUF models' llama.cpp contexts between requests. By
+        /// default each GGUF model keeps one, and a request reuses the longest
+        /// prompt prefix it shares with the request before, so a chat reads
+        /// only its new turn.
+        #[arg(long)]
+        no_prefix_reuse: bool,
+
         /// KV cache compression for MLX models, e.g. turbo8v3 (TurboQuant: 8-bit keys,
         /// 3-bit values) or turbo0v4. GGUF models are unaffected. Default: f16
         #[arg(long)]
@@ -640,6 +647,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             no_kv_cache,
             kv_ram_cache,
             no_kv_ram_cache,
+            no_prefix_reuse,
             kv_scheme,
             batch_slots,
             ram_cache,
@@ -706,6 +714,9 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             }
             // A server's first request shouldn't pay for compiling GPU kernels.
             manager.set_warm_up(true);
+            if no_prefix_reuse {
+                manager.set_prefix_reuse(false);
+            }
 
             let manager = manager.into_arc();
             let store = std::sync::Arc::new(spindll::model_store::ModelStore::new(None));

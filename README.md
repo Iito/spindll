@@ -32,6 +32,7 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **Agent-client APIs** -- Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), so Claude Code and Codex CLI run against spindll as a local backend
 - **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded
 - **Continuous batching** -- concurrent requests to the same model share a single context via sequence IDs
+- **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; MLX models reuse prefixes through their own prompt cache
 - **KV cache** -- disk-backed prefix caching with optional ChaCha20-Poly1305 encryption at rest
 - **Chat templates** -- reads the template from GGUF metadata, falls back to ChatML, and honors a sidecar override named after the model file plus `.jinja` (e.g. `model.gguf.jinja`; raw Jinja or a built-in name like `gemma`) for models shipping a broken or missing template
 - **GGUF metadata** -- extracts model name, description, and architecture from file headers
@@ -133,6 +134,8 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 --no-kv-cache              Turn off the KV cache (disk and in-memory tiers)
 --kv-ram-cache <SIZE>      In-memory KV cache [default: 512M]
 --no-kv-ram-cache          Turn off the in-memory KV cache
+--no-prefix-reuse          Don't keep GGUF models' contexts between requests, so
+                           every request reads its whole prompt
 --kv-scheme <SCHEME>       Compress MLX models' KV cache [default: f16]. TurboQuant:
                            turbo8v3 (8-bit keys, 3-bit values; upstream's default
                            pick), turbo0v4 (f16 keys, 4-bit values; safest),

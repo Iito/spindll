@@ -3,21 +3,24 @@
 
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::OnceLock;
-#[cfg(feature = "vision")]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
 
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::token::LlamaToken;
 #[cfg(feature = "vision")]
 use llama_cpp_2::mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText, mtmd_default_marker};
 #[cfg(feature = "vision")]
 use llama_cpp_2::sampling::LlamaSampler;
 
-use crate::engine::streaming::{GenerateParams, GenerateResult, generate_streaming};
+use crate::engine::streaming::{
+    GenerateParams, GenerateResult, generate_streaming, generate_streaming_live,
+};
 use crate::engine::apply_chat_template_with_fallback;
 use crate::engine::tools::{ToolChoice, ToolSpec};
 #[cfg(feature = "vision")]
@@ -246,7 +249,12 @@ impl InferenceBackend for LlamaCppBackend {
             None
         };
 
+        // Recurrent and hybrid models can't drop part of a sequence.
+        let can_trim = !model.is_recurrent() && !model.is_hybrid();
         Ok(Box::new(LlamaCppModel {
+            live: Mutex::new(None),
+            prefix_reuse: AtomicBool::new(true),
+            can_trim,
             model,
             n_ctx,
             n_ctx_train,
@@ -263,7 +271,31 @@ impl InferenceBackend for LlamaCppBackend {
     }
 }
 
+/// A context kept open between requests, so the next request can keep the KV
+/// state of the prefix it shares with this one (`generate_streaming_live`).
+struct LiveContext {
+    /// Borrows the `LlamaModel` of the `LlamaCppModel` that holds this, with
+    /// the lifetime erased since both live in that struct. That's sound
+    /// because `LlamaCppModel` declares `live` before `model`, so this is
+    /// always dropped first, and a context reaches its model only through
+    /// llama.cpp's own pointer, which moving the Rust struct doesn't change.
+    ctx: LlamaContext<'static>,
+    /// What the KV cache holds for sequence 0, in order.
+    held: Vec<LlamaToken>,
+    /// A hash of the encryption key of the caller these tokens came from, so
+    /// one caller never reuses (or times) another caller's prefix.
+    owner: Option<[u8; 32]>,
+}
+
 pub struct LlamaCppModel {
+    /// The live context, if a request has made one. It must stay declared
+    /// before `model`: see `LiveContext::ctx`.
+    live: Mutex<Option<LiveContext>>,
+    /// Whether requests go through `live` (`set_prefix_reuse`).
+    prefix_reuse: AtomicBool,
+    /// False for recurrent and hybrid models, which can't drop part of a
+    /// sequence and so reuse only a prompt that extends everything held.
+    can_trim: bool,
     model: LlamaModel,
     n_ctx: u32,
     n_ctx_train: u32,
@@ -290,6 +322,101 @@ impl LlamaCppModel {
     pub fn gpu_layers(&self) -> u32 {
         self.gpu_layers
     }
+
+    /// Turn prefix reuse on (the default) or off. With it on, a request runs
+    /// in a context the model keeps open between requests, and keeps the KV
+    /// state of the longest prefix (16 tokens or more) it shares with the
+    /// request before; turning it off frees that context's KV cache.
+    pub fn set_prefix_reuse(&self, on: bool) {
+        self.prefix_reuse.store(on, Ordering::Relaxed);
+        if !on {
+            *self.live.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Run a request in the live context, reusing the longest prefix it
+    /// shares with the request before. `None`, having done nothing, when
+    /// prefix reuse is off or another request is using the context: the
+    /// caller then runs it in a fresh one.
+    pub(crate) fn try_generate_live(
+        &self,
+        prompt: &str,
+        params: &GenerateParams,
+        encryption_key: Option<&[u8; 32]>,
+        on_token: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<anyhow::Result<GenerateResult>> {
+        if !self.prefix_reuse.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut slot = match self.live.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(poisoned)) => {
+                // A request panicked mid-way, so the KV cache is unknown.
+                self.live.clear_poison();
+                let mut slot = poisoned.into_inner();
+                *slot = None;
+                slot
+            }
+        };
+        let owner = encryption_key.map(|key| {
+            use sha2::Digest;
+            sha2::Sha256::digest(key).into()
+        });
+        if let Some(live) = slot.as_mut()
+            && live.owner != owner
+        {
+            live.ctx.clear_kv_cache();
+            live.held.clear();
+            live.owner = owner;
+        }
+        let live = match slot.as_mut() {
+            Some(live) => live,
+            None => match self.new_live_context(owner) {
+                Ok(live) => slot.insert(live),
+                Err(e) => return Some(Err(e)),
+            },
+        };
+        Some(generate_streaming_live(
+            &self.model,
+            &mut live.ctx,
+            &mut live.held,
+            self.can_trim,
+            prompt,
+            params,
+            on_token,
+        ))
+    }
+
+    fn new_live_context(&self, owner: Option<[u8; 32]>) -> anyhow::Result<LiveContext> {
+        let ctx = self.new_context()?;
+        // SAFETY: see `LiveContext::ctx`.
+        let ctx = unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(ctx) };
+        Ok(LiveContext { ctx, held: Vec::new(), owner })
+    }
+
+    /// A context sized for this model's requests.
+    fn new_context(&self) -> anyhow::Result<LlamaContext<'_>> {
+        // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
+        // hits GGML_ASSERT and crashes the engine on prompts longer than 512.
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(self.n_ctx))
+            .with_n_batch(self.n_ctx);
+        self.model
+            .new_context(shared_backend(), ctx_params)
+            .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))
+    }
+
+    /// Run a request in a context made for it alone.
+    pub(crate) fn generate_fresh(
+        &self,
+        prompt: &str,
+        params: &GenerateParams,
+        on_token: &mut dyn FnMut(&str) -> bool,
+    ) -> anyhow::Result<GenerateResult> {
+        let mut ctx = self.new_context()?;
+        generate_streaming(&self.model, &mut ctx, prompt, params, on_token)
+    }
 }
 
 impl BackendModel for LlamaCppModel {
@@ -299,16 +426,10 @@ impl BackendModel for LlamaCppModel {
         params: &GenerateParams,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
-        // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
-        // hits GGML_ASSERT and crashes the engine on prompts longer than 512.
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(self.n_ctx))
-            .with_n_batch(self.n_ctx);
-        let mut ctx = self
-            .model
-            .new_context(shared_backend(), ctx_params)
-            .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))?;
-        generate_streaming(&self.model, &mut ctx, prompt, params, on_token)
+        if let Some(result) = self.try_generate_live(prompt, params, None, &mut *on_token) {
+            return result;
+        }
+        self.generate_fresh(prompt, params, on_token)
     }
 
     fn apply_chat_template(
@@ -540,6 +661,7 @@ impl BackendModel for LlamaCppModel {
                 prompt_tokens,
                 completion_tokens: 0,
                 cache_hit: false,
+                cached_tokens: 0,
             });
         }
 
@@ -583,6 +705,7 @@ impl BackendModel for LlamaCppModel {
             prompt_tokens,
             completion_tokens,
             cache_hit: false,
+            cached_tokens: 0,
         })
     }
 }

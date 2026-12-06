@@ -122,6 +122,8 @@ pub struct ModelManager {
     batch_slots: usize,
     /// Warm each model up after loading it: see [`BackendModel::warm_up`].
     warm_up: bool,
+    /// Reuse GGUF prompt prefixes across requests: see [`Self::set_prefix_reuse`].
+    prefix_reuse: bool,
     /// Idle-reload gating: timestamp of last load/generate.
     last_activity: RwLock<Instant>,
     /// Idle-reload waits for this to hit zero.
@@ -205,6 +207,7 @@ impl ModelManager {
             metrics: Arc::new(Metrics::new()),
             batch_slots: 0,
             warm_up: false,
+            prefix_reuse: true,
             last_activity: RwLock::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
@@ -227,6 +230,7 @@ impl ModelManager {
             metrics: Arc::new(Metrics::new()),
             batch_slots: 0,
             warm_up: false,
+            prefix_reuse: true,
             last_activity: RwLock::new(Instant::now()),
             active_requests: AtomicUsize::new(0),
             weak_self: OnceLock::new(),
@@ -255,6 +259,23 @@ impl ModelManager {
     /// run would only move that cost.
     pub fn set_warm_up(&mut self, on: bool) {
         self.warm_up = on;
+    }
+
+    /// Reuse prompt prefixes across requests on GGUF models (on by default).
+    /// Each GGUF model then keeps one llama.cpp context open between
+    /// requests, and a request keeps the KV state of the longest prefix, 16
+    /// tokens or more, that its prompt shares with the request before, so a
+    /// chat reads only its new turn. The context's KV cache is the one the
+    /// memory budget already counts for the model. A request that finds the
+    /// context busy runs in a fresh one, as every request did before. Off
+    /// frees the kept contexts.
+    pub fn set_prefix_reuse(&mut self, on: bool) {
+        self.prefix_reuse = on;
+        for loaded in self.models.read().unwrap().values() {
+            if let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
+                llama.set_prefix_reuse(on);
+            }
+        }
     }
 
     fn total_loaded_bytes(&self) -> u64 {
@@ -445,6 +466,9 @@ impl ModelManager {
         };
 
         let model = backend.load_model(path, load_params)?;
+        if let Some(llama) = model.as_any().downcast_ref::<LlamaCppModel>() {
+            llama.set_prefix_reuse(self.prefix_reuse);
+        }
         if self.warm_up {
             let started = Instant::now();
             match model.warm_up() {
@@ -705,6 +729,7 @@ impl ModelManager {
             Ok(stats) => {
                 tracing::info!(
                     prompt_tokens = stats.prompt_tokens,
+                    cached_tokens = stats.cached_tokens,
                     completion_tokens = stats.completion_tokens,
                     elapsed_ms = elapsed_us / 1000,
                     "generation complete"
@@ -763,6 +788,7 @@ impl ModelManager {
                         prompt_tokens,
                         completion_tokens,
                         cache_hit: false,
+                        cached_tokens: 0,
                     });
                 }
                 Some(BatchEvent::Error(msg)) => {
@@ -778,6 +804,7 @@ impl ModelManager {
             prompt_tokens: 0,
             completion_tokens: 0,
             cache_hit: false,
+            cached_tokens: 0,
         })
     }
 
@@ -797,33 +824,53 @@ impl ModelManager {
             .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
         *loaded.last_used.write().unwrap() = Instant::now();
 
-        // KV cache path: GGUF models with cache enabled get the cached generate path.
-        if let Some(cache) = &self.kv_cache
-            && let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
-                // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
-                // hits GGML_ASSERT and crashes on prompts longer than 512 tokens.
-                let ctx_params = LlamaContextParams::default()
-                    .with_n_ctx(NonZeroU32::new(loaded.n_ctx))
-                    .with_n_batch(loaded.n_ctx);
-                let mut ctx = llama
-                    .llama_model()
-                    .new_context(llama.llama_backend(), ctx_params)
-                    .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))?;
-                return generate_streaming_cached(
-                    llama.llama_model(),
-                    &mut ctx,
-                    prompt,
-                    params,
-                    model_name,
-                    &loaded.digest,
-                    cache,
-                    self.kv_ram_cache.as_ref(),
-                    encryption_key,
-                    on_token,
-                );
-            }
-
+        if let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
+            return self.generate_gguf(llama, loaded, model_name, prompt, params, encryption_key, on_token);
+        }
         loaded.model.generate(prompt, params, on_token)
+    }
+
+    /// A GGUF request: in the model's live context when it's free (prefix
+    /// reuse), else through the exact-match KV caches when they're on, else in
+    /// a fresh context.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_gguf(
+        &self,
+        llama: &LlamaCppModel,
+        loaded: &LoadedModel,
+        model_name: &str,
+        prompt: &str,
+        params: &GenerateParams,
+        encryption_key: Option<&[u8; 32]>,
+        on_token: &mut dyn FnMut(&str) -> bool,
+    ) -> anyhow::Result<GenerateResult> {
+        if let Some(result) = llama.try_generate_live(prompt, params, encryption_key, &mut *on_token) {
+            return result;
+        }
+        let Some(cache) = &self.kv_cache else {
+            return llama.generate_fresh(prompt, params, on_token);
+        };
+        // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
+        // hits GGML_ASSERT and crashes on prompts longer than 512 tokens.
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(loaded.n_ctx))
+            .with_n_batch(loaded.n_ctx);
+        let mut ctx = llama
+            .llama_model()
+            .new_context(llama.llama_backend(), ctx_params)
+            .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))?;
+        generate_streaming_cached(
+            llama.llama_model(),
+            &mut ctx,
+            prompt,
+            params,
+            model_name,
+            &loaded.digest,
+            cache,
+            self.kv_ram_cache.as_ref(),
+            encryption_key,
+            on_token,
+        )
     }
 
     /// Apply the model's chat template and generate in one step.
@@ -880,6 +927,7 @@ impl ModelManager {
             Ok(stats) => {
                 tracing::info!(
                     prompt_tokens = stats.prompt_tokens,
+                    cached_tokens = stats.cached_tokens,
                     completion_tokens = stats.completion_tokens,
                     elapsed_ms = elapsed_us / 1000,
                     "generation complete"
@@ -922,30 +970,11 @@ impl ModelManager {
             .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
         *loaded.last_used.write().unwrap() = Instant::now();
 
-        // KV cache path: GGUF models need the prompt as a string.
-        if let Some(cache) = &self.kv_cache
-            && let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
-                let prompt = loaded.model.apply_chat_template(messages, tools, tool_choice)?;
-                let ctx_params = LlamaContextParams::default()
-                    .with_n_ctx(NonZeroU32::new(loaded.n_ctx))
-                    .with_n_batch(loaded.n_ctx);
-                let mut ctx = llama
-                    .llama_model()
-                    .new_context(llama.llama_backend(), ctx_params)
-                    .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))?;
-                return generate_streaming_cached(
-                    llama.llama_model(),
-                    &mut ctx,
-                    &prompt,
-                    params,
-                    model_name,
-                    &loaded.digest,
-                    cache,
-                    self.kv_ram_cache.as_ref(),
-                    encryption_key,
-                    on_token,
-                );
-            }
+        // GGUF models take the prompt as a string.
+        if let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
+            let prompt = loaded.model.apply_chat_template(messages, tools, tool_choice)?;
+            return self.generate_gguf(llama, loaded, model_name, &prompt, params, encryption_key, on_token);
+        }
 
         // All other backends (MLX): fused template + generation.
         loaded.model.generate_chat(messages, tools, tool_choice, params, on_token)
@@ -1812,5 +1841,118 @@ mod batch_slot_tests {
         }
         // Dropping the manager joins the scheduler thread, freeing its context.
         drop(Arc::into_inner(mgr).expect("no other handle to the manager"));
+    }
+}
+
+#[cfg(test)]
+mod prefix_reuse_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn small_gguf() -> PathBuf {
+        let p = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        assert!(p.exists(), "model not found: {}", p.display());
+        p
+    }
+
+    fn manager() -> ModelManager {
+        let mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.load_model("m", &small_gguf(), None).unwrap();
+        mgr
+    }
+
+    const SYSTEM: &str = "You are a terse assistant for a geography quiz. Answer every \
+        question with the name of one city and nothing else, without punctuation.";
+
+    fn messages(question: &str) -> Vec<(String, String)> {
+        vec![("system".into(), SYSTEM.into()), ("user".into(), question.into())]
+    }
+
+    fn params() -> GenerateParams {
+        GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() }
+    }
+
+    fn ask(mgr: &ModelManager, question: &str, key: Option<&[u8; 32]>) -> GenerateResult {
+        mgr.generate_chat("m", &messages(question), &[], &ToolChoice::Auto, &params(), key, |_| true)
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_chat_reuses_its_system_prompt_from_the_turn_before() {
+        let mgr = manager();
+        assert_eq!(ask(&mgr, "What is the capital of France?", None).cached_tokens, 0);
+        let second = ask(&mgr, "What is the capital of Japan?", None);
+        assert!(second.cached_tokens as usize >= crate::engine::streaming::MIN_PREFIX_REUSE);
+        assert!(second.cached_tokens < second.prompt_tokens);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn the_exact_match_caches_do_not_take_over_from_the_live_context() {
+        // serve turns both exact-match tiers on; GGUF requests still reuse prefixes.
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        mgr.enable_kv_cache_with_dir(dir.path().to_path_buf(), 1 << 30);
+        mgr.enable_kv_ram_cache(1 << 30);
+        mgr.load_model("m", &small_gguf(), None).unwrap();
+        ask(&mgr, "What is the capital of France?", None);
+        assert!(ask(&mgr, "What is the capital of Japan?", None).cached_tokens > 0);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn callers_with_different_keys_never_share_a_prefix() {
+        let mgr = manager();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        ask(&mgr, "What is the capital of Spain?", Some(&a));
+        assert_eq!(ask(&mgr, "What is the capital of Spain?", Some(&b)).cached_tokens, 0);
+        assert!(ask(&mgr, "What is the capital of Spain?", Some(&b)).cached_tokens > 0);
+        assert_eq!(ask(&mgr, "What is the capital of Spain?", None).cached_tokens, 0);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_request_that_finds_the_context_busy_runs_in_a_fresh_one() {
+        let mgr = manager().into_arc();
+        ask(&mgr, "What is the capital of Italy?", None);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let mgr = Arc::clone(&mgr);
+            std::thread::spawn(move || {
+                let mut first = true;
+                mgr.generate_chat("m", &messages("What is the capital of Italy?"), &[], &ToolChoice::Auto,
+                    &params(), None, |_| {
+                        // Hold the live context until the other request is done.
+                        if std::mem::take(&mut first) {
+                            started_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        }
+                        true
+                    })
+                    .unwrap()
+            })
+        };
+        started_rx.recv().unwrap();
+        let busy = ask(&mgr, "What is the capital of Italy?", None);
+        release_tx.send(()).unwrap();
+        let held = holder.join().unwrap();
+        assert_eq!(busy.cached_tokens, 0, "the busy request can't use the live context");
+        assert!(busy.completion_tokens > 0);
+        assert!(held.cached_tokens > 0);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn with_prefix_reuse_off_every_prompt_is_read_in_full() {
+        let mut mgr = manager();
+        mgr.set_prefix_reuse(false);
+        ask(&mgr, "What is the capital of Peru?", None);
+        assert_eq!(ask(&mgr, "What is the capital of Peru?", None).cached_tokens, 0);
+        mgr.set_prefix_reuse(true);
+        ask(&mgr, "What is the capital of Peru?", None);
+        assert!(ask(&mgr, "What is the capital of Peru?", None).cached_tokens > 0);
     }
 }

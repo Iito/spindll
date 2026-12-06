@@ -764,7 +764,7 @@ mod tests {
     impl BackendModel for RepliesWith {
         fn generate(&self, _: &str, p: &EngineParams, on_token: &mut dyn FnMut(&str) -> bool) -> anyhow::Result<GenerateResult> {
             on_token("word");
-            Ok(GenerateResult { prompt_tokens: 3, completion_tokens: self.0.min(p.max_tokens), cache_hit: false })
+            Ok(GenerateResult { prompt_tokens: 3, completion_tokens: self.0.min(p.max_tokens), cache_hit: false, cached_tokens: 0 })
         }
         fn apply_chat_template(&self, _: &[(String, String)], _: &[crate::engine::tools::ToolSpec], _: &crate::engine::tools::ToolChoice) -> anyhow::Result<String> { Ok("prompt".into()) }
         fn n_ctx(&self) -> u32 { 2048 }
