@@ -28,6 +28,8 @@ See [`proto/spindll.proto`](../proto/spindll.proto) for full message definitions
 
 `GenerateParams.stop` is ignored: Generate and Chat have no stop sequences.
 
+The last frame of a Generate or Chat stream (`done: true`) carries `usage` and a `finish_reason`: `"length"` when the reply reached `max_tokens`, `"stop"` when the model ended it, or `"tool_calls"` on Chat when a call fired.
+
 **Load / Unload** -- explicit model lifecycle control. Load resolves the name to its canonical registry key and loads the model under that key. `LoadResponse.message` names the key (`loaded <key>`, or `<key> already loaded` with `already_loaded: true`, for idempotent preloading). A name that doesn't resolve fails with `NOT_FOUND`, and a failed load with `INTERNAL`. Unload takes an alias or the key, and fails with `NOT_FOUND` if the model isn't loaded. `LoadRequest` accepts optional fields for fine-grained lifecycle control:
 
 | Field | Type | Default | Description |
@@ -71,7 +73,7 @@ Parsed calls arrive on the final `ChatResponse` (the `done: true` frame):
 | Field | Type | Description |
 |-------|------|-------------|
 | `tool_calls` | repeated `ToolCall` | Parsed calls (`id`, `name`, `arguments` JSON string) |
-| `finish_reason` | string | `"tool_calls"` when a call fired, else `"stop"` |
+| `finish_reason` | string | `"tool_calls"` when a call fired, else `"length"` when the reply reached `max_tokens`, else `"stop"` |
 
 ```protobuf
 message Tool {
