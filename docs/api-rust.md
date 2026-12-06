@@ -39,6 +39,12 @@ manager.set_batch_slots(8);
 // serve` turns this on.
 manager.set_warm_up(true);
 
+// Prompt prefix reuse for GGUF models is on by default: each keeps one
+// llama.cpp context between requests, and a request reads only what follows
+// the longest prefix (16 tokens or more) it shares with the request before.
+// GenerateResult::cached_tokens says how many it kept. Turn it off with:
+// manager.set_prefix_reuse(false);
+
 // Enable RAM cache for recently-evicted model weights (4GB budget). After an
 // unload or eviction the manager reads the GGUF file once to pull it into the
 // OS page cache, so a reload skips the disk. It keeps no bytes itself.

@@ -83,7 +83,7 @@ mod tests {
             _: &GenerateParams,
             _: &mut dyn FnMut(&str) -> bool,
         ) -> anyhow::Result<GenerateResult> {
-            Ok(GenerateResult { prompt_tokens: 0, completion_tokens: 0, cache_hit: false })
+            Ok(GenerateResult { prompt_tokens: 0, completion_tokens: 0, cache_hit: false, cached_tokens: 0 })
         }
         fn apply_chat_template(
             &self,

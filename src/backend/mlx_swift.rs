@@ -372,6 +372,7 @@ impl MlxSwiftEngine {
             prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit: false,
+            cached_tokens: 0,
         })
     }
 
@@ -401,6 +402,7 @@ impl MlxSwiftEngine {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 cache_hit: false,
+                cached_tokens: 0,
             });
         }
 
@@ -472,6 +474,7 @@ impl MlxSwiftEngine {
             prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit:         false,
+            cached_tokens: 0,
         })
     }
 
@@ -623,6 +626,7 @@ impl MlxSwiftEngine {
             prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit: false,
+            cached_tokens: 0,
         })
     }
 }
@@ -647,7 +651,7 @@ impl BackendModel for MlxSwiftEngine {
     ) -> anyhow::Result<GenerateResult> {
         // MLX has no disk KV cache; prefill is a cheap no-op.
         if params.prefill_only {
-            return Ok(GenerateResult { prompt_tokens: 0, completion_tokens: 0, cache_hit: false });
+            return Ok(GenerateResult { prompt_tokens: 0, completion_tokens: 0, cache_hit: false, cached_tokens: 0 });
         }
         self.chat_generate_dyn(messages, tools, tool_choice, params, on_token)
     }

@@ -121,6 +121,29 @@ pub struct GenerateResult {
     pub completion_tokens: u32,
     /// Whether the KV cache was hit for this prompt.
     pub cache_hit: bool,
+    /// Prompt tokens a GGUF model kept from the request before it instead of
+    /// reading them again (see [`generate_streaming_live`]). 0 when nothing
+    /// was reused.
+    pub cached_tokens: u32,
+}
+
+/// The shortest shared prefix worth keeping, as in the MLX prompt cache: a
+/// shorter match is mostly the chat template's opening, cheap to read again.
+pub(crate) const MIN_PREFIX_REUSE: usize = 16;
+
+/// How many of the `held` tokens, the ones a live context's KV cache holds,
+/// a request for `prompt` keeps: their longest common prefix, minus the
+/// prompt's last token when the prompt ends inside it (that token is decoded
+/// again for its logits), and 0 below [`MIN_PREFIX_REUSE`]. A model that
+/// can't drop part of a sequence (`can_trim` false: recurrent and hybrid
+/// models) keeps the prefix only when the prompt extends everything held.
+pub(crate) fn reuse_len<T: PartialEq>(held: &[T], prompt: &[T], can_trim: bool) -> usize {
+    let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let keep = common.min(prompt.len().saturating_sub(1));
+    if keep < MIN_PREFIX_REUSE || (keep < held.len() && !can_trim) {
+        return 0;
+    }
+    keep
 }
 
 impl GenerateResult {
@@ -199,11 +222,38 @@ pub fn generate_streaming(
     if params.prefill_only {
         return Ok(GenerateResult {
             prompt_tokens: prompt_token_count,
-            completion_tokens: 0,
-            cache_hit: false,
+            ..Default::default()
         });
     }
 
+    let n_cur = batch.n_tokens();
+    let completion_tokens =
+        sample_reply(model, ctx, params, &mut batch, last_idx, n_cur, &mut on_token, |_| {})?;
+    tracing::Span::current().record("completion_tokens", completion_tokens);
+
+    Ok(GenerateResult {
+        prompt_tokens: prompt_token_count,
+        completion_tokens,
+        ..Default::default()
+    })
+}
+
+/// Sample up to `params.max_tokens` reply tokens, the first from the logits at
+/// `logit_idx` in the batch just decoded, and decode each into the KV cache at
+/// the next position from `n_cur`. `decoded` sees each token that went in. An
+/// end-of-generation token, or `on_token` returning false, ends the reply
+/// without decoding that token.
+#[allow(clippy::too_many_arguments)]
+fn sample_reply(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext,
+    params: &GenerateParams,
+    batch: &mut LlamaBatch,
+    mut logit_idx: i32,
+    mut n_cur: i32,
+    on_token: &mut impl FnMut(&str) -> bool,
+    mut decoded: impl FnMut(llama_cpp_2::token::LlamaToken),
+) -> anyhow::Result<u32> {
     let base = [
         LlamaSampler::temp(params.temperature),
         LlamaSampler::top_k(params.top_k),
@@ -220,13 +270,12 @@ pub fn generate_streaming(
 
     let vocab = model.vocab();
     let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut n_cur = batch.n_tokens();
     let mut completion_tokens = 0u32;
 
     // n_cur tracks the KV position (non-zero base), so enumerate doesn't apply.
     #[allow(clippy::explicit_counter_loop)]
     for _ in 0..params.max_tokens {
-        let token = sampler.sample(ctx, batch.n_tokens() - 1);
+        let token = sampler.sample(ctx, logit_idx);
         sampler.accept(token);
 
         if vocab.is_eog(token) {
@@ -242,17 +291,104 @@ pub fn generate_streaming(
 
         batch.clear();
         batch.add(token, n_cur, &[0], true)?;
-        ctx.decode(&mut batch)?;
+        ctx.decode(batch)?;
+        decoded(token);
+        logit_idx = 0;
         n_cur += 1;
     }
+    Ok(completion_tokens)
+}
 
-    tracing::Span::current().record("completion_tokens", completion_tokens);
+/// Generate in a context kept open between requests. `held` lists the tokens
+/// its KV cache holds for sequence 0; the request keeps the KV state of the
+/// longest prefix its prompt shares with them ([`reuse_len`]), drops the
+/// rest, and decodes only what's new. `held` comes back listing the prompt
+/// and every reply token decoded after it, ready for the next request.
+/// `can_trim` is false for models that can't drop part of a sequence.
+#[tracing::instrument(skip_all, fields(prompt_tokens, cached_tokens, completion_tokens))]
+pub fn generate_streaming_live(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext,
+    held: &mut Vec<llama_cpp_2::token::LlamaToken>,
+    can_trim: bool,
+    prompt: &str,
+    params: &GenerateParams,
+    mut on_token: impl FnMut(&str) -> bool,
+) -> anyhow::Result<GenerateResult> {
+    let tokens = tokenize_prompt(model, prompt);
+    if tokens.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    let n_ctx = ctx.n_ctx();
+    let original_tokens = tokens.len();
+    let (tokens, truncated) = truncate_to_fit(tokens, n_ctx, params.max_tokens, 5);
+    tracing::info!(original_tokens, kept = tokens.len(), n_ctx, truncated, "tokenized prompt");
 
-    Ok(GenerateResult {
-        prompt_tokens: prompt_token_count,
-        completion_tokens,
-        cache_hit: false,
-    })
+    let mut keep = reuse_len(held, &tokens, can_trim);
+    if keep < held.len() {
+        // A partial removal can still fail; then start from an empty cache.
+        let cut = keep > 0
+            && ctx
+                .clear_kv_cache_seq(Some(0), Some(keep as u32), None)
+                .unwrap_or(false);
+        if !cut {
+            ctx.clear_kv_cache();
+            keep = 0;
+        }
+    }
+    held.truncate(keep);
+
+    let result = live_turn(model, ctx, held, &tokens, keep, params, &mut on_token);
+    if result.is_err() {
+        // The KV cache and `held` may no longer agree: forget both.
+        ctx.clear_kv_cache();
+        held.clear();
+    }
+    result
+}
+
+/// The rest of [`generate_streaming_live`], once the KV cache holds exactly
+/// the first `keep` prompt tokens.
+fn live_turn(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext,
+    held: &mut Vec<llama_cpp_2::token::LlamaToken>,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+    keep: usize,
+    params: &GenerateParams,
+    on_token: &mut impl FnMut(&str) -> bool,
+) -> anyhow::Result<GenerateResult> {
+    // reuse_len keeps at most all but the last token, so there's always one.
+    let new = &tokens[keep..];
+    let mut batch = LlamaBatch::new(new.len().max(512), 1);
+    let last_idx = new.len() as i32 - 1;
+    for (i, token) in (0_i32..).zip(new.iter()) {
+        batch.add(*token, keep as i32 + i, &[0], i == last_idx)?;
+    }
+    ctx.decode(&mut batch)?;
+    held.extend_from_slice(new);
+
+    let span = tracing::Span::current();
+    span.record("prompt_tokens", tokens.len());
+    span.record("cached_tokens", keep);
+    if keep > 0 {
+        tracing::info!(cached_tokens = keep, prompt_tokens = tokens.len(), "reused a prompt prefix");
+    }
+    let stats = GenerateResult {
+        prompt_tokens: tokens.len() as u32,
+        cache_hit: keep > 0,
+        cached_tokens: keep as u32,
+        ..Default::default()
+    };
+    if params.prefill_only {
+        return Ok(stats);
+    }
+
+    let n_cur = tokens.len() as i32;
+    let completion_tokens =
+        sample_reply(model, ctx, params, &mut batch, last_idx, n_cur, on_token, |t| held.push(t))?;
+    span.record("completion_tokens", completion_tokens);
+    Ok(GenerateResult { completion_tokens, ..stats })
 }
 
 /// Snapshot sequence 0's KV state into the RAM cache.
@@ -428,31 +564,12 @@ pub fn generate_streaming_cached(
     if params.prefill_only {
         return Ok(GenerateResult {
             prompt_tokens: prompt_token_count_result,
-            completion_tokens: 0,
             cache_hit,
+            ..Default::default()
         });
     }
 
-    // Sample tokens
-    let base = [
-        LlamaSampler::temp(params.temperature),
-        LlamaSampler::top_k(params.top_k),
-        LlamaSampler::top_p(params.top_p, 1),
-        LlamaSampler::dist(params.seed),
-    ];
-    // A grammar sampler (when set) goes first so it constrains the token set
-    // before temperature/top-k/top-p narrow it.
-    #[cfg(feature = "grammar")]
-    let mut sampler =
-        LlamaSampler::chain_simple(grammar_sampler(model, params).into_iter().chain(base));
-    #[cfg(not(feature = "grammar"))]
-    let mut sampler = LlamaSampler::chain_simple(base);
-
-    let vocab = model.vocab();
-    let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut n_cur = tokens.len() as i32;
-    let mut completion_tokens = 0u32;
-
+    let n_cur = tokens.len() as i32;
     let mut batch = LlamaBatch::new(tokens.len().max(512), 1);
 
     // On cache miss, encode_prompt already decoded the full prompt batch and
@@ -462,7 +579,7 @@ pub fn generate_streaming_cached(
     // recurrent or hybrid model's state back one token: then the prompt is
     // read in full, as on a miss.
     let mut reread = false;
-    let mut logit_idx = if cache_hit {
+    let logit_idx = if cache_hit {
         let last_pos = (tokens.len() - 1) as u32;
         let cut = ctx
             .clear_kv_cache_seq(Some(0), Some(last_pos), Some(last_pos + 1))
@@ -482,36 +599,15 @@ pub fn generate_streaming_cached(
         tokens.len() as i32 - 1
     };
 
-    // n_cur tracks the KV position (non-zero base), so enumerate doesn't apply.
-    #[allow(clippy::explicit_counter_loop)]
-    for _ in 0..params.max_tokens {
-        let token = sampler.sample(ctx, logit_idx);
-        sampler.accept(token);
-
-        if vocab.is_eog(token) {
-            break;
-        }
-
-        completion_tokens += 1;
-        let piece = super::token_piece(&vocab, token, &mut decoder);
-
-        if !on_token(&piece) {
-            break;
-        }
-
-        batch.clear();
-        batch.add(token, n_cur, &[0], true)?;
-        ctx.decode(&mut batch)?;
-        logit_idx = 0;
-        n_cur += 1;
-    }
-
+    let completion_tokens =
+        sample_reply(model, ctx, params, &mut batch, logit_idx, n_cur, &mut on_token, |_| {})?;
     tracing::Span::current().record("completion_tokens", completion_tokens);
 
     Ok(GenerateResult {
         prompt_tokens: prompt_token_count_result,
         completion_tokens,
         cache_hit: cache_hit && !reread,
+        ..Default::default()
     })
 }
 
@@ -717,5 +813,163 @@ mod bos_tests {
         let mut none = vec![9, 2, 2];
         collapse_double_bos(&mut none, 2);
         assert_eq!(none, [9, 2, 2], "only the start counts");
+    }
+}
+
+#[cfg(test)]
+mod prefix_reuse_tests {
+    use super::*;
+    use crate::backend::llamacpp::shared_backend;
+    use llama_cpp_2::context::params::LlamaContextParams;
+    use llama_cpp_2::model::params::LlamaModelParams;
+    use std::num::NonZeroU32;
+    use std::path::PathBuf;
+
+    fn ids(n: usize) -> Vec<u32> {
+        (0..n as u32).collect()
+    }
+
+    #[test]
+    fn keeps_the_shared_prefix_of_a_longer_prompt() {
+        let held = ids(40);
+        let mut prompt = ids(30);
+        prompt.extend([900, 901, 902]);
+        assert_eq!(reuse_len(&held, &prompt, true), 30);
+    }
+
+    #[test]
+    fn an_exact_repeat_decodes_its_last_token_again() {
+        let held = ids(40);
+        assert_eq!(reuse_len(&held, &ids(40), true), 39);
+        // A prompt that ends inside what's held, too.
+        assert_eq!(reuse_len(&held, &ids(25), true), 24);
+    }
+
+    #[test]
+    fn a_match_under_the_floor_starts_over() {
+        let held = ids(40);
+        let mut prompt = ids(MIN_PREFIX_REUSE - 1);
+        prompt.push(999);
+        assert_eq!(reuse_len(&held, &prompt, true), 0);
+        let mut prompt = ids(MIN_PREFIX_REUSE);
+        prompt.push(999);
+        assert_eq!(reuse_len(&held, &prompt, true), MIN_PREFIX_REUSE);
+        assert_eq!(reuse_len(&[], &ids(40), true), 0);
+    }
+
+    #[test]
+    fn a_model_that_cannot_cut_reuses_only_what_the_prompt_extends() {
+        let held = ids(40);
+        let mut extends = ids(40);
+        extends.push(999);
+        assert_eq!(reuse_len(&held, &extends, false), 40);
+        let mut diverges = ids(30);
+        diverges.push(999);
+        assert_eq!(reuse_len(&held, &diverges, false), 0);
+        // An exact repeat would have to cut its last token.
+        assert_eq!(reuse_len(&held, &ids(40), false), 0);
+    }
+
+    fn small_model() -> LlamaModel {
+        let path = PathBuf::from(std::env::var("HOME").unwrap()).join(
+            ".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        );
+        assert!(path.exists(), "model not found: {}", path.display());
+        LlamaModel::load_from_file(shared_backend(), &path, &LlamaModelParams::default()).unwrap()
+    }
+
+    fn context(model: &LlamaModel) -> LlamaContext<'_> {
+        let params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(1024))
+            .with_n_batch(1024);
+        model.new_context(shared_backend(), params).unwrap()
+    }
+
+    const SYSTEM: &str = "<|im_start|>system\nYou are a terse assistant for a geography quiz. \
+        Answer every question with the name of one city and nothing else.<|im_end|>\n";
+
+    fn chat(question: &str) -> String {
+        format!("{SYSTEM}<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n")
+    }
+
+    fn greedy() -> GenerateParams {
+        GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() }
+    }
+
+    fn fresh(model: &LlamaModel, prompt: &str) -> String {
+        let mut out = String::new();
+        let mut ctx = context(model);
+        generate_streaming(model, &mut ctx, prompt, &greedy(), |p| {
+            out.push_str(p);
+            true
+        })
+        .unwrap();
+        out
+    }
+
+    fn live(
+        model: &LlamaModel,
+        ctx: &mut LlamaContext,
+        held: &mut Vec<llama_cpp_2::token::LlamaToken>,
+        prompt: &str,
+    ) -> (GenerateResult, String) {
+        let mut out = String::new();
+        let stats = generate_streaming_live(model, ctx, held, true, prompt, &greedy(), |p| {
+            out.push_str(p);
+            true
+        })
+        .unwrap();
+        (stats, out)
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_second_question_reads_only_what_it_adds_and_answers_as_a_fresh_context_does() {
+        let model = small_model();
+        let mut ctx = context(&model);
+        let mut held = Vec::new();
+
+        let (first, _) = live(&model, &mut ctx, &mut held, &chat("What is the capital of France?"));
+        assert_eq!(first.cached_tokens, 0);
+
+        let second_prompt = chat("What is the capital of Japan?");
+        let (second, reply) = live(&model, &mut ctx, &mut held, &second_prompt);
+        let a = tokenize_prompt(&model, &chat("What is the capital of France?"));
+        let b = tokenize_prompt(&model, &second_prompt);
+        let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        assert!(shared >= MIN_PREFIX_REUSE, "test prompts share only {shared} tokens");
+        assert_eq!(second.cached_tokens as usize, shared);
+        assert_eq!(second.prompt_tokens as usize, b.len());
+        assert!(second.cache_hit);
+        assert_eq!(reply, fresh(&model, &second_prompt));
+        // `held` lists the prompt and the reply tokens that went into the cache.
+        assert_eq!(&held[..b.len()], &b[..]);
+        assert_eq!(held.len(), b.len() + second.completion_tokens as usize);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn an_exact_repeat_reads_one_token_and_gives_the_same_reply() {
+        let model = small_model();
+        let mut ctx = context(&model);
+        let mut held = Vec::new();
+        let prompt = chat("What is the capital of Italy?");
+        let (cold, first) = live(&model, &mut ctx, &mut held, &prompt);
+        let (warm, again) = live(&model, &mut ctx, &mut held, &prompt);
+        assert_eq!(warm.cached_tokens, cold.prompt_tokens - 1);
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn an_unrelated_prompt_starts_from_an_empty_cache() {
+        let model = small_model();
+        let mut ctx = context(&model);
+        let mut held = Vec::new();
+        live(&model, &mut ctx, &mut held, &chat("What is the capital of Spain?"));
+        let other = "<|im_start|>user\nName one prime number.<|im_end|>\n<|im_start|>assistant\n";
+        let (stats, reply) = live(&model, &mut ctx, &mut held, other);
+        assert_eq!(stats.cached_tokens, 0);
+        assert_eq!(reply, fresh(&model, other));
     }
 }
