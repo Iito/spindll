@@ -22,7 +22,7 @@ use super::kv_cache::KvCache;
 use super::kv_ram_cache::KvRamCache;
 use super::metrics::Metrics;
 use super::ram_cache::RamCache;
-use super::streaming::{GenerateParams, GenerateResult, generate_streaming_cached};
+use super::streaming::{ExactCaches, GenerateParams, GenerateResult, generate_streaming_exact};
 use super::tools::{ToolChoice, ToolSpec};
 
 /// Eviction tier. Low evicts first, LRU tiebreak within tier.
@@ -831,8 +831,8 @@ impl ModelManager {
     }
 
     /// A GGUF request: in the model's live context when it's free (prefix
-    /// reuse), else through the exact-match KV caches when they're on, else in
-    /// a fresh context.
+    /// reuse, then the exact-match KV caches), else in a fresh context, using
+    /// the exact-match caches when either tier is on.
     #[allow(clippy::too_many_arguments)]
     fn generate_gguf(
         &self,
@@ -844,10 +844,19 @@ impl ModelManager {
         encryption_key: Option<&[u8; 32]>,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
-        if let Some(result) = llama.try_generate_live(prompt, params, encryption_key, &mut *on_token) {
+        let caches = (self.kv_cache.is_some() || self.kv_ram_cache.is_some()).then(|| ExactCaches {
+            disk: self.kv_cache.as_ref(),
+            ram: self.kv_ram_cache.as_ref(),
+            model_name,
+            model_digest: &loaded.digest,
+            encryption_key,
+        });
+        if let Some(result) =
+            llama.try_generate_live(prompt, params, encryption_key, caches.as_ref(), &mut *on_token)
+        {
             return result;
         }
-        let Some(cache) = &self.kv_cache else {
+        let Some(caches) = caches else {
             return llama.generate_fresh(prompt, params, on_token);
         };
         // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
@@ -859,18 +868,7 @@ impl ModelManager {
             .llama_model()
             .new_context(llama.llama_backend(), ctx_params)
             .map_err(|e| anyhow::anyhow!("failed to create context: {e}"))?;
-        generate_streaming_cached(
-            llama.llama_model(),
-            &mut ctx,
-            prompt,
-            params,
-            model_name,
-            &loaded.digest,
-            cache,
-            self.kv_ram_cache.as_ref(),
-            encryption_key,
-            on_token,
-        )
+        generate_streaming_exact(llama.llama_model(), &mut ctx, prompt, params, &caches, on_token)
     }
 
     /// Apply the model's chat template and generate in one step.
@@ -1942,6 +1940,45 @@ mod prefix_reuse_tests {
         assert_eq!(busy.cached_tokens, 0, "the busy request can't use the live context");
         assert!(busy.completion_tokens > 0);
         assert!(held.cached_tokens > 0);
+    }
+
+    /// A manager whose model has a digest, so the exact-match caches apply.
+    fn manager_with_ram_tier() -> ModelManager {
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.enable_kv_ram_cache(1 << 30);
+        mgr.load_model_with_digest("m", &small_gguf(), None, "sha256:test".into()).unwrap();
+        mgr
+    }
+
+    fn prefill(mgr: &ModelManager, question: &str) -> GenerateResult {
+        let params = GenerateParams { prefill_only: true, ..params() };
+        mgr.generate_chat("m", &messages(question), &[], &ToolChoice::Auto, &params, None, |_| true)
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_prefilled_prompt_is_found_again_after_another_conversation() {
+        let mgr = manager_with_ram_tier();
+        prefill(&mgr, "What is the capital of Chile?");
+        // Another conversation replaces what the live context holds.
+        mgr.generate("m", "Write one word about the sea.", &params(), None, |_| true).unwrap();
+        let back = ask(&mgr, "What is the capital of Chile?", None);
+        assert!(back.cache_hit);
+        assert_eq!(back.cached_tokens, back.prompt_tokens - 1, "the prefilled state wasn't restored");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn the_ram_tier_works_without_the_disk_tier() {
+        let mut mgr = manager_with_ram_tier();
+        // Off, every request takes the exact-match path.
+        mgr.set_prefix_reuse(false);
+        let first = ask(&mgr, "What is the capital of Kenya?", None);
+        assert!(!first.cache_hit);
+        let again = ask(&mgr, "What is the capital of Kenya?", None);
+        assert!(again.cache_hit, "an exact repeat missed the RAM tier");
+        assert_eq!(again.cached_tokens, again.prompt_tokens - 1);
     }
 
     #[test]

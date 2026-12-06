@@ -19,7 +19,7 @@ use llama_cpp_2::mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputTex
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::engine::streaming::{
-    GenerateParams, GenerateResult, generate_streaming, generate_streaming_live,
+    ExactCaches, GenerateParams, GenerateResult, generate_streaming, generate_streaming_live,
 };
 use crate::engine::apply_chat_template_with_fallback;
 use crate::engine::tools::{ToolChoice, ToolSpec};
@@ -335,14 +335,16 @@ impl LlamaCppModel {
     }
 
     /// Run a request in the live context, reusing the longest prefix it
-    /// shares with the request before. `None`, having done nothing, when
-    /// prefix reuse is off or another request is using the context: the
-    /// caller then runs it in a fresh one.
+    /// shares with the request before, or a state `exact` saved for this very
+    /// prompt. `None`, having done nothing, when prefix reuse is off or
+    /// another request is using the context: the caller then runs it in a
+    /// fresh one.
     pub(crate) fn try_generate_live(
         &self,
         prompt: &str,
         params: &GenerateParams,
         encryption_key: Option<&[u8; 32]>,
+        exact: Option<&ExactCaches>,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> Option<anyhow::Result<GenerateResult>> {
         if !self.prefix_reuse.load(Ordering::Relaxed) {
@@ -384,6 +386,7 @@ impl LlamaCppModel {
             self.can_trim,
             prompt,
             params,
+            exact,
             on_token,
         ))
     }
@@ -426,7 +429,7 @@ impl BackendModel for LlamaCppModel {
         params: &GenerateParams,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
-        if let Some(result) = self.try_generate_live(prompt, params, None, &mut *on_token) {
+        if let Some(result) = self.try_generate_live(prompt, params, None, None, &mut *on_token) {
             return result;
         }
         self.generate_fresh(prompt, params, on_token)

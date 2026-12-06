@@ -305,6 +305,12 @@ fn sample_reply(
 /// rest, and decodes only what's new. `held` comes back listing the prompt
 /// and every reply token decoded after it, ready for the next request.
 /// `can_trim` is false for models that can't drop part of a sequence.
+///
+/// With `exact` given, a prompt the live context doesn't hold in full is
+/// looked up in the exact-match caches first, and a saved state restored, so
+/// a prompt sent through Prefill is found again after other conversations
+/// replaced the live one. A `prefill_only` request saves its prompt there.
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(prompt_tokens, cached_tokens, completion_tokens))]
 pub fn generate_streaming_live(
     model: &LlamaModel,
@@ -313,6 +319,7 @@ pub fn generate_streaming_live(
     can_trim: bool,
     prompt: &str,
     params: &GenerateParams,
+    exact: Option<&ExactCaches>,
     mut on_token: impl FnMut(&str) -> bool,
 ) -> anyhow::Result<GenerateResult> {
     let tokens = tokenize_prompt(model, prompt);
@@ -325,6 +332,29 @@ pub fn generate_streaming_live(
     tracing::info!(original_tokens, kept = tokens.len(), n_ctx, truncated, "tokenized prompt");
 
     let mut keep = reuse_len(held, &tokens, can_trim);
+    // A sliding-window cache that isn't full-size (swa_full off) drops the
+    // start of a sequence as it goes; then nothing held is a usable prefix.
+    if keep > 0 && ctx.kv_cache_seq_pos_min(0) > 0 {
+        keep = 0;
+    }
+    let exact = exact.filter(|caches| caches.cacheable());
+    let mut exact_hit = false;
+    if keep + 1 < tokens.len()
+        && let Some(caches) = exact
+    {
+        match restore_exact(ctx, caches, prompt, &tokens) {
+            Exact::Hit => {
+                *held = tokens.clone();
+                keep = tokens.len() - 1;
+                exact_hit = true;
+            }
+            Exact::Cleared => {
+                held.clear();
+                keep = 0;
+            }
+            Exact::Untouched => {}
+        }
+    }
     if keep < held.len() {
         // A partial removal can still fail; then start from an empty cache.
         let cut = keep > 0
@@ -339,10 +369,19 @@ pub fn generate_streaming_live(
     held.truncate(keep);
 
     let result = live_turn(model, ctx, held, &tokens, keep, params, &mut on_token);
-    if result.is_err() {
+    match &result {
+        // The KV cache holds exactly the prompt: keep it for later.
+        Ok(_) if params.prefill_only && !exact_hit => {
+            if let Some(caches) = exact {
+                save_exact(ctx, caches, prompt, &tokens);
+            }
+        }
         // The KV cache and `held` may no longer agree: forget both.
-        ctx.clear_kv_cache();
-        held.clear();
+        Err(_) => {
+            ctx.clear_kv_cache();
+            held.clear();
+        }
+        Ok(_) => {}
     }
     result
 }
@@ -414,12 +453,139 @@ fn restore_seq0(ctx: &mut LlamaContext, state: &SeqState) -> bool {
     }
 }
 
+/// The exact-match KV caches, an in-memory tier and a disk tier, each
+/// optional, and what keys their entries: a prompt found in one restores its
+/// saved state instead of being read.
+pub struct ExactCaches<'a> {
+    pub disk: Option<&'a KvCache>,
+    pub ram: Option<&'a KvRamCache>,
+    pub model_name: &'a str,
+    pub model_digest: &'a str,
+    pub encryption_key: Option<&'a [u8; 32]>,
+}
+
+impl ExactCaches<'_> {
+    /// With no content digest, this model's entries can't be told apart from
+    /// another model's under the same name, so they could be restored into
+    /// the wrong weights. Such a model runs uncached; re-importing it records
+    /// a digest.
+    fn cacheable(&self) -> bool {
+        if self.model_digest.is_empty() {
+            tracing::warn!(
+                model = self.model_name,
+                "kv cache: model has no content digest; running uncached (re-import it to cache)"
+            );
+            return false;
+        }
+        self.disk.is_some() || self.ram.is_some()
+    }
+
+    fn ram_hash(&self, prompt: &str) -> String {
+        KvRamCache::hash_key(prompt, self.model_name, self.model_digest, self.encryption_key)
+    }
+}
+
+/// What [`restore_exact`] did to the KV cache.
+enum Exact {
+    /// It holds exactly the prompt's tokens.
+    Hit,
+    /// Nothing was found; the cache is as it was.
+    Untouched,
+    /// A saved state was found but couldn't be used; the cache is empty.
+    Cleared,
+}
+
+/// Look `prompt` up in the RAM tier, then the disk tier, and restore the
+/// first saved state whose tokens are exactly `tokens`. A disk hit is copied
+/// into the RAM tier for next time.
+fn restore_exact(
+    ctx: &mut LlamaContext,
+    caches: &ExactCaches,
+    prompt: &str,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+) -> Exact {
+    let token_ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+    if let Some(rc) = caches.ram
+        && let Some((state, cached_tokens)) = rc.lookup(&caches.ram_hash(prompt))
+        && cached_tokens == token_ids
+    {
+        if restore_seq0(ctx, &state) {
+            tracing::debug!("kv cache: ram hit");
+            return Exact::Hit;
+        }
+        return Exact::Cleared;
+    }
+    let Some(disk) = caches.disk else {
+        return Exact::Untouched;
+    };
+    let key = caches.encryption_key;
+    let Some(cache_path) = disk.lookup(prompt, caches.model_name, caches.model_digest, key) else {
+        return Exact::Untouched;
+    };
+    let n_ctx = ctx.n_ctx() as usize;
+    let mut load = |path: &std::path::Path| ctx.state_load_file(path, n_ctx).ok();
+    let from_plain = |plain: Vec<u8>, load: &mut dyn FnMut(&std::path::Path) -> Option<Vec<llama_cpp_2::token::LlamaToken>>| {
+        let tmp = cache_path.with_extension("tmp");
+        std::fs::write(&tmp, &plain).ok()?;
+        let result = load(&tmp);
+        std::fs::remove_file(&tmp).ok();
+        result
+    };
+    let loaded = match load_state_from_disk(&cache_path, key) {
+        Some(plain) => from_plain(plain, &mut load),
+        None => None,
+    }
+    // An unencrypted entry from before the compressed format.
+    .or_else(|| if key.is_none() { load(&cache_path) } else { None });
+    match loaded {
+        Some(cached_tokens) if cached_tokens == tokens => {
+            if let Some(rc) = caches.ram {
+                snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &token_ids);
+            }
+            Exact::Hit
+        }
+        // state_load_file may have installed state before the tokens were
+        // compared: clear it rather than build on it.
+        _ => {
+            ctx.clear_kv_cache();
+            Exact::Cleared
+        }
+    }
+}
+
+/// Save the context's state, which must hold exactly `tokens`, the prompt's,
+/// to the exact-match caches.
+fn save_exact(
+    ctx: &LlamaContext,
+    caches: &ExactCaches,
+    prompt: &str,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+) {
+    if let Some(rc) = caches.ram {
+        let token_ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+        snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &token_ids);
+    }
+    let Some(disk) = caches.disk else {
+        return;
+    };
+    let key = caches.encryption_key;
+    let save_path = disk.save_path(prompt, caches.model_name, caches.model_digest, key);
+    let tmp = save_path.with_extension("tmp");
+    if ctx.state_save_file(&tmp, tokens).is_ok() {
+        if let Ok(raw) = std::fs::read(&tmp)
+            && save_state_to_disk(&save_path, &raw, key).is_ok()
+        {
+            disk.register(prompt, caches.model_name, caches.model_digest, key);
+        }
+        std::fs::remove_file(&tmp).ok();
+    }
+}
+
 /// Generate with KV cache support. On cache hit, restores saved state instead
 /// of re-encoding the prompt. On miss, saves the post-prompt state for next time.
 ///
 /// Three-tier lookup: RAM cache → disk cache → full prefill.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip_all, fields(prompt_tokens, completion_tokens, cache_hit))]
 pub fn generate_streaming_cached(
     model: &LlamaModel,
     ctx: &mut LlamaContext,
@@ -430,6 +596,20 @@ pub fn generate_streaming_cached(
     cache: &KvCache,
     ram_cache: Option<&KvRamCache>,
     encryption_key: Option<&[u8; 32]>,
+    on_token: impl FnMut(&str) -> bool,
+) -> anyhow::Result<GenerateResult> {
+    let caches = ExactCaches { disk: Some(cache), ram: ram_cache, model_name, model_digest, encryption_key };
+    generate_streaming_exact(model, ctx, prompt, params, &caches, on_token)
+}
+
+/// [`generate_streaming_cached`], with either exact-match tier optional.
+#[tracing::instrument(skip_all, fields(prompt_tokens, completion_tokens, cache_hit))]
+pub fn generate_streaming_exact(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext,
+    prompt: &str,
+    params: &GenerateParams,
+    caches: &ExactCaches,
     mut on_token: impl FnMut(&str) -> bool,
 ) -> anyhow::Result<GenerateResult> {
     let tokens = tokenize_prompt(model, prompt);
@@ -445,126 +625,29 @@ pub fn generate_streaming_cached(
 
     let prompt_token_count = tokens.len() as u32;
     tracing::Span::current().record("prompt_tokens", prompt_token_count);
-    let n_ctx = n_ctx_u32 as usize;
 
-    let token_ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
-
-    // With no content digest, this model's entries cannot be told apart from
-    // another model's under the same name, so they could be restored into the
-    // wrong weights. Run uncached; re-importing the model records a digest.
-    let cacheable = !model_digest.is_empty();
-    if !cacheable {
-        tracing::warn!(
-            model = model_name,
-            "kv cache: model has no content digest; running uncached (re-import it to cache)"
-        );
-    }
-    let ram_cache = ram_cache.filter(|_| cacheable);
-    let ram_hash = ram_cache
-        .map(|_| KvRamCache::hash_key(prompt, model_name, model_digest, encryption_key));
-
-    // ── Tier 1: RAM cache ──────────────────────────────────────────────
-    let cache_hit = if let (Some(rc), Some(hash)) = (ram_cache, ram_hash.as_deref()) {
-        if let Some((state, cached_tokens)) = rc.lookup(hash) {
-            if cached_tokens.len() == token_ids.len()
-                && cached_tokens.iter().zip(token_ids.iter()).all(|(a, b)| a == b)
-            {
-                let restored = restore_seq0(ctx, &state);
-                if restored {
-                    tracing::debug!("kv cache: ram hit");
-                }
-                restored
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    // ── Tier 2: Disk cache ─────────────────────────────────────────────
-    let cache_hit = if cache_hit {
-        true
-    } else if cacheable
-        && let Some(cache_path) = cache.lookup(prompt, model_name, model_digest, encryption_key)
-    {
-        let loaded = if encryption_key.is_some() {
-            load_state_from_disk(&cache_path, encryption_key).and_then(|plain| {
-                let tmp = cache_path.with_extension("tmp");
-                std::fs::write(&tmp, &plain).ok()?;
-                let result = ctx.state_load_file(&tmp, n_ctx).ok();
-                std::fs::remove_file(&tmp).ok();
-                result
-            })
-        } else {
-            load_state_from_disk(&cache_path, None)
-                .and_then(|plain| {
-                    let tmp = cache_path.with_extension("tmp");
-                    std::fs::write(&tmp, &plain).ok()?;
-                    let result = ctx.state_load_file(&tmp, n_ctx).ok();
-                    std::fs::remove_file(&tmp).ok();
-                    result
-                })
-                .or_else(|| ctx.state_load_file(&cache_path, n_ctx).ok())
-        };
-
-        match loaded {
-            Some(cached_tokens)
-                if cached_tokens.len() == tokens.len()
-                    && cached_tokens.iter().zip(tokens.iter()).all(|(a, b)| a == b) =>
-            {
-                // Promote to RAM cache for next time.
-                if let (Some(rc), Some(hash)) = (ram_cache, ram_hash.as_deref()) {
-                    snapshot_to_ram(ctx, rc, hash, &token_ids);
-                }
-                true
-            }
-            Some(_) => {
-                // state_load_file installed stale KV state before token
-                // validation rejected it — clear before prefill so the new
-                // decode runs on an empty cache instead of a contaminated one.
-                ctx.clear_kv_cache();
-                encode_prompt(model, ctx, &tokens)?;
-                false
-            }
-            None => {
-                encode_prompt(model, ctx, &tokens)?;
-                false
-            }
-        }
-    } else {
+    let cacheable = caches.cacheable();
+    let cache_hit = cacheable && matches!(restore_exact(ctx, caches, prompt, &tokens), Exact::Hit);
+    if !cache_hit {
         encode_prompt(model, ctx, &tokens)?;
-        false
-    };
-
+    }
     tracing::Span::current().record("cache_hit", cache_hit);
 
     // ── Save on miss ───────────────────────────────────────────────────
     if !cache_hit && cacheable {
-        // Save to RAM cache.
-        if let (Some(rc), Some(hash)) = (ram_cache, ram_hash.as_deref()) {
-            snapshot_to_ram(ctx, rc, hash, &token_ids);
-        }
-        // Save to disk cache.
-        let save_path = cache.save_path(prompt, model_name, model_digest, encryption_key);
-        let tmp = save_path.with_extension("tmp");
-        if ctx.state_save_file(&tmp, &tokens).is_ok() {
-            if let Ok(raw) = std::fs::read(&tmp)
-                && save_state_to_disk(&save_path, &raw, encryption_key).is_ok() {
-                    cache.register(prompt, model_name, model_digest, encryption_key);
-                }
-            std::fs::remove_file(&tmp).ok();
-        }
+        save_exact(ctx, caches, prompt, &tokens);
     }
 
     let prompt_token_count_result = prompt_token_count;
+    // On a hit every prompt token but the last, which is decoded again for
+    // its logits, came from the cache.
+    let cached_tokens = if cache_hit { prompt_token_count - 1 } else { 0 };
 
     if params.prefill_only {
         return Ok(GenerateResult {
             prompt_tokens: prompt_token_count_result,
             cache_hit,
+            cached_tokens,
             ..Default::default()
         });
     }
@@ -606,8 +689,9 @@ pub fn generate_streaming_cached(
     Ok(GenerateResult {
         prompt_tokens: prompt_token_count_result,
         completion_tokens,
+        // A prompt read again in full reused nothing.
         cache_hit: cache_hit && !reread,
-        ..Default::default()
+        cached_tokens: if reread { 0 } else { cached_tokens },
     })
 }
 
@@ -914,7 +998,7 @@ mod prefix_reuse_tests {
         prompt: &str,
     ) -> (GenerateResult, String) {
         let mut out = String::new();
-        let stats = generate_streaming_live(model, ctx, held, true, prompt, &greedy(), |p| {
+        let stats = generate_streaming_live(model, ctx, held, true, prompt, &greedy(), None, |p| {
             out.push_str(p);
             true
         })
