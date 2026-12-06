@@ -65,7 +65,7 @@ impl GenerateParams {
 /// unconstrained). The sampler triggers only after a tool-call opener so plain
 /// text is never constrained.
 #[cfg(feature = "grammar")]
-fn grammar_sampler(model: &LlamaModel, params: &GenerateParams) -> Option<LlamaSampler> {
+pub(crate) fn grammar_sampler(model: &LlamaModel, params: &GenerateParams) -> Option<LlamaSampler> {
     let grammar = params.grammar.as_deref()?;
     match LlamaSampler::grammar_lazy(
         model,
@@ -132,14 +132,18 @@ pub struct GenerateResult {
 /// Gemma 4), makes the model emit end-of-turn immediately — empty output. We
 /// keep `add_special` (so raw, non-templated prompts still get a BOS) and
 /// drop the duplicate when the text already supplied one.
-fn tokenize_prompt(model: &LlamaModel, prompt: &str) -> Vec<llama_cpp_2::token::LlamaToken> {
+pub(crate) fn tokenize_prompt(model: &LlamaModel, prompt: &str) -> Vec<llama_cpp_2::token::LlamaToken> {
     let vocab = model.vocab();
     let mut tokens = vocab.tokenize(prompt.as_bytes(), true, true); // add_special, parse_special
-    let bos = vocab.bos();
+    collapse_double_bos(&mut tokens, vocab.bos());
+    tokens
+}
+
+/// Drop the second of two leading `bos` tokens (see [`tokenize_prompt`]).
+fn collapse_double_bos<T: PartialEq>(tokens: &mut Vec<T>, bos: T) {
     if tokens.len() >= 2 && tokens[0] == bos && tokens[1] == bos {
         tokens.remove(1);
     }
-    tokens
 }
 
 /// Generate tokens from a prompt, calling `on_token` for each piece of text produced.
@@ -665,5 +669,23 @@ mod kv_restore_tests {
                 assert!(!src.contains(call.as_str()), "{file} calls {call}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bos_tests {
+    use super::collapse_double_bos;
+
+    #[test]
+    fn a_doubled_start_token_becomes_one() {
+        let mut doubled = vec![2, 2, 9, 9];
+        collapse_double_bos(&mut doubled, 2);
+        assert_eq!(doubled, [2, 9, 9]);
+        let mut single = vec![2, 9, 2];
+        collapse_double_bos(&mut single, 2);
+        assert_eq!(single, [2, 9, 2]);
+        let mut none = vec![9, 2, 2];
+        collapse_double_bos(&mut none, 2);
+        assert_eq!(none, [9, 2, 2], "only the start counts");
     }
 }
