@@ -141,6 +141,8 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 }
 ```
 
+When a GGUF model kept part of the prompt from the request before (prompt prefix reuse, on unless `serve --no-prefix-reuse`), `usage` adds `"prompt_tokens_details": {"cached_tokens": N}`. `prompt_tokens` still counts the whole prompt.
+
 **Request body:**
 
 | Field | Type | Required | Default |

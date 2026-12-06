@@ -107,7 +107,7 @@ Unknown content block types (`thinking`, `redacted_thinking`, `document`, …) a
 ## Not implemented
 
 - `/v1/messages/count_tokens`, batches, files
-- prompt caching fields (accepted, ignored; `usage` never reports cache reads)
+- prompt caching fields (accepted, ignored). spindll reuses prompt prefixes on its own: when a GGUF model keeps part of the prompt from the request before, `usage.cache_read_input_tokens` says how many tokens, and `input_tokens` counts only the rest, as Anthropic's API does
 - extended thinking (no `thinking` config; thinking blocks in history are dropped)
 - splitting out reasoning: a `<think>` block the model writes stays in the `text` content
 - server-side tools (web search etc.) — only client-executed function tools

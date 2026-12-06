@@ -116,6 +116,9 @@ message UsageStats {
   int32 prompt_tokens = 1;
   int32 completion_tokens = 2;
   float tokens_per_second = 3;
+  // Prompt tokens kept from the request before instead of read again
+  // (GGUF prefix reuse); 0 when none were.
+  int32 cached_tokens = 4;
 }
 
 // --- Model Management ---

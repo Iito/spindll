@@ -49,6 +49,7 @@ fn send_usage(
     UsageStats {
         prompt_tokens: stats.prompt_tokens as i32,
         completion_tokens: stats.completion_tokens as i32,
+        cached_tokens: stats.cached_tokens as i32,
         tokens_per_second: if elapsed > 0.0 {
             stats.completion_tokens as f32 / elapsed
         } else {
@@ -904,5 +905,23 @@ mod proto_message_text_tests {
             ],
         };
         assert_eq!(proto_message_text(&m), "see this");
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn usage_carries_the_reused_prefix() {
+        let stats = crate::engine::GenerateResult {
+            prompt_tokens: 40,
+            completion_tokens: 4,
+            cache_hit: true,
+            cached_tokens: 32,
+        };
+        let usage = send_usage(stats, 2.0);
+        assert_eq!((usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens), (40, 32, 4));
+        assert_eq!(usage.tokens_per_second, 2.0);
     }
 }

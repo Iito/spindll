@@ -354,6 +354,7 @@ fn build_response(
     status: &str,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_tokens: u32,
 ) -> Value {
     json!({
         "id": id,
@@ -371,7 +372,7 @@ fn build_response(
         "parallel_tool_calls": true,
         "usage": {
             "input_tokens": prompt_tokens,
-            "input_tokens_details": { "cached_tokens": 0 },
+            "input_tokens_details": { "cached_tokens": cached_tokens },
             "output_tokens": completion_tokens,
             "output_tokens_details": { "reasoning_tokens": 0 },
             "total_tokens": prompt_tokens + completion_tokens,
@@ -460,7 +461,7 @@ pub(crate) async fn responses_create(
                 }
             };
 
-            let skeleton = build_response(&resp_id, &model, Vec::new(), "in_progress", 0, 0);
+            let skeleton = build_response(&resp_id, &model, Vec::new(), "in_progress", 0, 0, 0);
             em.send("response.created", json!({ "response": skeleton }));
             em.send("response.in_progress", json!({ "response": skeleton }));
 
@@ -484,7 +485,7 @@ pub(crate) async fn responses_create(
                             "completed"
                         };
                         let full = build_response(&resp_id, &model, items, status,
-                            stats.prompt_tokens, stats.completion_tokens);
+                            stats.prompt_tokens, stats.completion_tokens, stats.cached_tokens);
                         em.send(terminal_event(status), json!({ "response": full }));
                     }
                     Err(e) => {
@@ -535,7 +536,7 @@ pub(crate) async fn responses_create(
                         em.send("response.output_item.done", json!({ "output_index": 0, "item": item }));
                         let status = if stats.completion_tokens >= max_tokens { "incomplete" } else { "completed" };
                         let full = build_response(&resp_id, &model, vec![item], status,
-                            stats.prompt_tokens, stats.completion_tokens);
+                            stats.prompt_tokens, stats.completion_tokens, stats.cached_tokens);
                         em.send(terminal_event(status), json!({ "response": full }));
                     }
                     Err(e) => {
@@ -569,7 +570,7 @@ pub(crate) async fn responses_create(
                     "completed"
                 };
                 Json(build_response(&new_id("resp"), &model, items, status,
-                    stats.prompt_tokens, stats.completion_tokens))
+                    stats.prompt_tokens, stats.completion_tokens, stats.cached_tokens))
                 .into_response()
             }
             Ok(Err(e)) => resp_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.to_string()),
@@ -844,5 +845,18 @@ mod tests {
         })).await;
         assert_eq!(status, 400);
         assert!(text.contains("input_image"));
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn input_token_details_carry_the_reused_prefix() {
+        let v = build_response("resp_1", "m", Vec::new(), "completed", 40, 3, 32);
+        assert_eq!(v["usage"]["input_tokens"], 40);
+        assert_eq!(v["usage"]["input_tokens_details"]["cached_tokens"], 32);
+        assert_eq!(v["usage"]["total_tokens"], 43);
     }
 }
