@@ -32,8 +32,8 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **Agent-client APIs** -- Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), so Claude Code and Codex CLI run against spindll as a local backend
 - **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded
 - **Continuous batching** -- concurrent requests to the same model share a single context via sequence IDs
-- **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; MLX models reuse prefixes through their own prompt cache
-- **KV cache** -- exact-match prompt caches in memory and on disk, with optional ChaCha20-Poly1305 encryption at rest; the `Prefill` call fills them ahead of a request
+- **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; a chat that another one replaced picks up again from the in-memory KV cache; MLX models reuse prefixes through their own prompt cache
+- **KV cache** -- prompt caches in memory and on disk, with optional ChaCha20-Poly1305 encryption at rest; the disk one matches whole prompts, and the in-memory one also finds a saved prompt or conversation by its longest shared prefix; the `Prefill` call fills them ahead of a request
 - **Chat templates** -- reads the template from GGUF metadata, falls back to ChatML, and honors a sidecar override named after the model file plus `.jinja` (e.g. `model.gguf.jinja`; raw Jinja or a built-in name like `gemma`) for models shipping a broken or missing template
 - **GGUF metadata** -- extracts model name, description, and architecture from file headers
 - **Memory-aware** -- configurable budget; budget-aware n_ctx auto-resolution at load time prevents silent OOMs
