@@ -25,9 +25,9 @@ The bridge exports 12 `@_cdecl` functions, and `include/mlx_bridge.h` declares 9
 | `mlx_model_load(path)` | Load an MLX-format directory (safetensors + config.json), as a VLM if mlx-swift-lm can, else as an LLM. Returns an opaque `MlxModelHandle*` (NULL on failure). |
 | `mlx_model_free(handle)` | Release the handle and all associated MLX resources. |
 | `mlx_model_is_vlm(handle)` | `1` if the model loaded as a VLM (takes images), else `0`. |
-| `mlx_generate(handle, prompt, max_tokens, temp, top_p, seed, cb, ctx)` | Tokenize `prompt` directly (no chat template) and stream detokenized chunks via `cb`. Returns generated token count, or `-1` on error. |
-| `mlx_chat_generate(handle, messages_json, tools_json, max_tokens, temp, top_p, seed, cb, ctx)` | Apply the chat template and generate in one call, with the prompt KV cache. Returns like `mlx_generate`. |
-| `mlx_chat_generate_vision(handle, messages_json, image_path, max_tokens, temp, top_p, seed, cb, ctx)` | VLM chat: attach the image at `image_path` (NULL for none) to the last user message. No prompt cache. Fails for a model without a chat template. |
+| `mlx_generate(handle, prompt, max_tokens, temp, top_p, seed, cb, ctx, prompt_tokens)` | Tokenize `prompt` directly (no chat template) and stream detokenized chunks via `cb`. Returns generated token count, or `-1` on error. Writes the prompt's token count to `prompt_tokens` when it isn't NULL. |
+| `mlx_chat_generate(handle, messages_json, tools_json, max_tokens, temp, top_p, seed, cb, ctx, prompt_tokens)` | Apply the chat template and generate in one call, with the prompt KV cache. Returns like `mlx_generate`; `prompt_tokens` counts the whole rendered prompt, cached prefix included. |
+| `mlx_chat_generate_vision(handle, messages_json, image_path, max_tokens, temp, top_p, seed, cb, ctx, prompt_tokens)` | VLM chat: attach the image at `image_path` (NULL for none) to the last user message. No prompt cache. Fails for a model without a chat template. `prompt_tokens` counts the prepared input, the image's tokens included. |
 | `mlx_apply_chat_template(handle, messages_json, tools_json)` | Render the tokenizer's Jinja chat template over a JSON `[{role, content}, ...]` array and return a UTF-8 string. `tools_json` is a JSON array of OpenAI tool specs bound to the template's `tools` variable, or NULL. Caller frees with `mlx_free_string`. |
 | `mlx_free_string(s)` | Release a string returned by `mlx_apply_chat_template`. NULL-safe. |
 | `mlx_embed(handle, text, out_data, out_len)` | Mean-pool the input embedding rows of `text`'s tokens into a unit vector, a heuristic rather than a trained embedding. Returns the prompt token count, or `-1`. Caller frees `*out_data` with `mlx_free_floats`. |
@@ -39,7 +39,7 @@ The three generate calls take `seed` but ignore it.
 
 ### Header drift
 
-`mlx_bridge.h` does not declare `mlx_chat_generate`, `mlx_set_cache_budgets` or `mlx_set_kv_scheme`. Rust doesn't read the header: `src/backend/mlx_swift.rs` declares all 12 functions in its own `extern "C"` block. `mlx_chat_generate` is the fast path: it applies the chat template, looks up the prompt KV cache, and streams generation in a single `ModelContainer.perform` entry — no decode→encode round-trip. Add the missing declarations to the header if C consumers other than Rust need them.
+`mlx_bridge.h` does not declare `mlx_set_cache_budgets` or `mlx_set_kv_scheme`. Rust doesn't read the header: `src/backend/mlx_swift.rs` declares all 12 functions in its own `extern "C"` block. `mlx_chat_generate` is the fast path: it applies the chat template, looks up the prompt KV cache, and streams generation in a single `ModelContainer.perform` entry — no decode→encode round-trip. Add the missing declarations to the header if C consumers other than Rust need them.
 
 ## Prompt KV cache
 
