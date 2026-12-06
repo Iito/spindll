@@ -3,9 +3,14 @@
 
 //! In-memory KV state cache for the llama.cpp backend.
 //!
-//! Entries are keyed by exact prompt hash, so hits require the same prompt and
-//! do not reuse partial prefixes. The shared `--kv-ram-cache` budget flag also
-//! budgets MLX prefix caching, but MLX performs prefix reuse internally.
+//! [`KvRamCache::lookup`] finds an entry by an exact key, the hash of its
+//! prompt. An entry inserted with a scope (a model and a caller, see
+//! [`KvRamCache::scope_key`]) can also be found by [`KvRamCache::lookup_best`],
+//! which picks the entry in that scope whose tokens best fit a new prompt: a
+//! saved prompt ([`KvRamCache::insert_in_scope`]) or a saved conversation
+//! ([`KvRamCache::insert_conversation`]), picked up again where a new request
+//! extends it. The shared `--kv-ram-cache` budget flag also budgets MLX prefix
+//! caching, but MLX keeps that cache itself.
 //!
 //! Entries are opaque [`SeqState`] snapshots of sequence 0, taken with
 //! `LlamaContext::state_seq_get` and restored with `state_seq_set`. The
@@ -48,6 +53,10 @@ struct KvRamEntry<S> {
     state: Arc<S>,
     /// Token IDs associated with this state, for validation on restore.
     tokens: Vec<i32>,
+    /// The scope [`KvRamCache::lookup_best`] finds this entry in, if any.
+    scope: Option<String>,
+    /// For a saved conversation, how many of `tokens` were its last prompt.
+    prompt_len: Option<usize>,
     /// Snapshot size in bytes.
     size_bytes: u64,
     /// Monotonic access ID for LRU ordering.
@@ -89,6 +98,51 @@ impl KvRamCache {
         hasher.update(prompt.as_bytes());
         format!("{:x}", hasher.finalize())
     }
+
+    /// The scope a model's entries for one caller share, so that
+    /// [`Self::lookup_best`] never hands one caller's state to another, or one
+    /// model's to another model. `owner` is a hash of the caller's encryption
+    /// key, which keeps callers apart as [`Self::hash_key`] does.
+    pub fn scope_key(model_name: &str, model_digest: &str, owner: Option<&[u8; 32]>) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"scope\x00");
+        hasher.update(model_name.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(model_digest.as_bytes());
+        hasher.update(b"\x00");
+        if let Some(owner) = owner {
+            hasher.update(b"owner:");
+            hasher.update(owner);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+}
+
+/// The key of a saved conversation: its scope and the tokens it holds.
+fn conversation_key(scope: &str, tokens: &[i32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"conversation\x00");
+    hasher.update(scope.as_bytes());
+    hasher.update(b"\x00");
+    for token in tokens {
+        hasher.update(token.to_le_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// An entry [`KvRamCache::lookup_best`] found.
+pub struct Found<S> {
+    /// Its key, for [`KvRamCache::remove`].
+    pub key: String,
+    pub state: Arc<S>,
+    /// The tokens its state holds.
+    pub tokens: Vec<i32>,
+    /// What the lookup's `score` gave it.
+    pub score: usize,
+    /// For a saved conversation, how many of `tokens` were its last prompt;
+    /// `None` for a saved prompt.
+    pub prompt_len: Option<usize>,
 }
 
 impl<S: KvSnapshot> KvRamCache<S> {
@@ -109,9 +163,62 @@ impl<S: KvSnapshot> KvRamCache<S> {
         Some((Arc::clone(&entry.state), entry.tokens.clone()))
     }
 
+    /// Of the entries in `scope`, the one `score` (given an entry's tokens)
+    /// rates highest, if that is at least `min_score` (and above 0). A tie
+    /// goes to the entry holding fewer tokens, the cheaper one to restore.
+    /// The entry found moves up in the LRU order.
+    pub fn lookup_best(&self, scope: &str, min_score: usize, score: impl Fn(&[i32]) -> usize) -> Option<Found<S>> {
+        let mut entries = self.entries.lock().unwrap();
+        let (key, best) = entries
+            .iter()
+            .filter(|(_, e)| e.scope.as_deref() == Some(scope))
+            .map(|(k, e)| (k, score(&e.tokens), e.tokens.len()))
+            .filter(|&(_, s, _)| s >= min_score.max(1))
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)))
+            .map(|(k, s, _)| (k.clone(), s))?;
+        let entry = entries.get_mut(&key)?;
+        entry.last_used = next_access_id();
+        Some(Found {
+            state: Arc::clone(&entry.state),
+            tokens: entry.tokens.clone(),
+            score: best,
+            prompt_len: entry.prompt_len,
+            key,
+        })
+    }
+
+    /// Whether a snapshot of `bytes` fits the budget at all, so a caller can
+    /// skip taking one that [`Self::insert`] would drop.
+    pub fn fits(&self, bytes: u64) -> bool {
+        bytes <= self.max_bytes
+    }
+
+    /// Drop the entry under `key`, if there is one.
+    pub fn remove(&self, key: &str) {
+        self.entries.lock().unwrap().remove(key);
+    }
+
     /// Insert a snapshot, evicting LRU entries if the budget would be exceeded.
     /// A snapshot larger than the whole budget is skipped.
     pub fn insert(&self, hash: &str, state: S, tokens: &[i32]) {
+        self.insert_entry(hash, None, None, state, tokens);
+    }
+
+    /// [`Self::insert`] for a saved prompt, which [`Self::lookup_best`] also
+    /// finds in `scope`.
+    pub fn insert_in_scope(&self, hash: &str, scope: &str, state: S, tokens: &[i32]) {
+        self.insert_entry(hash, Some(scope), None, state, tokens);
+    }
+
+    /// Insert a saved conversation, which [`Self::lookup_best`] finds in
+    /// `scope`: the state of a context holding `tokens`, of which the first
+    /// `prompt_len` were its last prompt and the rest that prompt's reply.
+    /// Saving the same tokens again in the same scope replaces the entry.
+    pub fn insert_conversation(&self, scope: &str, state: S, tokens: &[i32], prompt_len: usize) {
+        self.insert_entry(&conversation_key(scope, tokens), Some(scope), Some(prompt_len), state, tokens);
+    }
+
+    fn insert_entry(&self, hash: &str, scope: Option<&str>, prompt_len: Option<usize>, state: S, tokens: &[i32]) {
         let size = state.byte_len() as u64;
 
         if size > self.max_bytes {
@@ -134,6 +241,8 @@ impl<S: KvSnapshot> KvRamCache<S> {
             KvRamEntry {
                 state: Arc::new(state),
                 tokens: tokens.to_vec(),
+                scope: scope.map(str::to_string),
+                prompt_len,
                 size_bytes: size,
                 last_used: next_access_id(),
             },
@@ -309,6 +418,115 @@ mod tests {
         let h_k2 = KvRamCache::hash_key("prompt", "model", "digest", Some(&[0xBB; 32]));
         assert_ne!(h_a, h_k1);
         assert_ne!(h_k1, h_k2);
+    }
+
+    /// How many leading tokens an entry shares with `prompt`.
+    fn shared(prompt: &[i32]) -> impl Fn(&[i32]) -> usize + '_ {
+        move |held| held.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+    }
+
+    #[test]
+    fn lookup_best_picks_the_entry_sharing_the_most_with_the_prompt() {
+        let cache = cache(1_048_576);
+        cache.insert_in_scope("short", "s", make_state(8), &[1, 2]);
+        cache.insert_conversation("s", make_state(8), &[1, 2, 3, 9], 3);
+        cache.insert_in_scope("off", "s", make_state(8), &[7, 7, 7, 7]);
+
+        let found = cache.lookup_best("s", 1, shared(&[1, 2, 3, 4])).unwrap();
+        assert_eq!(found.tokens, vec![1, 2, 3, 9]);
+        assert_eq!(found.score, 3);
+        assert_eq!(found.prompt_len, Some(3), "a conversation reports its prompt's length");
+    }
+
+    #[test]
+    fn lookup_best_only_looks_in_its_scope() {
+        let cache = cache(1_048_576);
+        cache.insert_in_scope("theirs", "other caller", make_state(8), &[1, 2, 3]);
+        cache.insert("unscoped", make_state(8), &[1, 2, 3]);
+
+        assert!(cache.lookup_best("mine", 1, shared(&[1, 2, 3])).is_none());
+    }
+
+    #[test]
+    fn lookup_best_ignores_a_score_under_the_minimum() {
+        let cache = cache(1_048_576);
+        cache.insert_in_scope("k", "s", make_state(8), &[1, 2, 3]);
+
+        assert!(cache.lookup_best("s", 4, shared(&[1, 2, 3, 4])).is_none());
+        let found = cache.lookup_best("s", 3, shared(&[1, 2, 3, 4])).unwrap();
+        assert_eq!(found.prompt_len, None, "a saved prompt has no reply");
+        assert!(cache.lookup_best("s", 0, shared(&[5])).is_none(), "a score of 0 is never a match");
+    }
+
+    #[test]
+    fn lookup_best_breaks_a_tie_with_the_smaller_entry() {
+        let cache = cache(1_048_576);
+        cache.insert_in_scope("big", "s", make_state(8), &[1, 2, 3, 4, 5, 6]);
+        cache.insert_in_scope("small", "s", make_state(8), &[1, 2, 3, 8]);
+
+        let found = cache.lookup_best("s", 1, shared(&[1, 2, 3, 7])).unwrap();
+        assert_eq!(found.tokens, vec![1, 2, 3, 8]);
+        assert_eq!(found.key, "small");
+    }
+
+    #[test]
+    fn lookup_best_moves_its_entry_up_the_lru_order() {
+        let cache = cache(2048);
+        cache.insert_in_scope("a", "s", make_state(1024), &[1]);
+        cache.insert_in_scope("b", "s", make_state(1024), &[2]);
+
+        cache.lookup_best("s", 1, shared(&[1]));
+        cache.insert("c", make_state(1024), &[3]);
+
+        assert!(cache.lookup("a").is_some(), "a was used last");
+        assert!(cache.lookup("b").is_none());
+    }
+
+    #[test]
+    fn a_conversation_is_keyed_by_its_scope_and_tokens() {
+        let cache = cache(1_048_576);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2);
+        cache.insert_conversation("s", make_state(128), &[1, 2, 3], 3);
+        assert_eq!(cache.stats().0, 1, "the same tokens saved again replace the entry");
+        assert_eq!(cache.lookup_best("s", 1, shared(&[1, 2, 3])).unwrap().prompt_len, Some(3));
+
+        cache.insert_conversation("s", make_state(64), &[1, 2, 4], 2);
+        cache.insert_conversation("t", make_state(64), &[1, 2, 3], 2);
+        assert_eq!(cache.stats(), (3, 128 + 64 + 64, 1_048_576));
+    }
+
+    #[test]
+    fn remove_drops_an_entry_and_its_bytes() {
+        let cache = cache(1_048_576);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2);
+        cache.insert_in_scope("prompt", "s", make_state(32), &[1, 2]);
+
+        let found = cache.lookup_best("s", 1, shared(&[1, 2, 3, 4])).unwrap();
+        cache.remove(&found.key);
+        cache.remove("no such key");
+
+        assert_eq!(cache.stats().0, 1);
+        assert_eq!(cache.stats().1, 32);
+        assert_eq!(cache.lookup_best("s", 1, shared(&[1, 2, 3, 4])).unwrap().key, "prompt");
+    }
+
+    #[test]
+    fn fits_compares_with_the_whole_budget() {
+        let cache = cache(1024);
+        assert!(cache.fits(1024));
+        assert!(!cache.fits(1025));
+    }
+
+    #[test]
+    fn scope_keys_tell_callers_and_models_apart() {
+        let none = KvRamCache::scope_key("model", "digest", None);
+        let a = KvRamCache::scope_key("model", "digest", Some(&[0xAA; 32]));
+        let b = KvRamCache::scope_key("model", "digest", Some(&[0xBB; 32]));
+        let other = KvRamCache::scope_key("model", "other digest", None);
+        assert_eq!(none, KvRamCache::scope_key("model", "digest", None));
+        assert!(none != a && a != b && none != other);
+        assert_ne!(conversation_key(&a, &[1, 2, 3]), conversation_key(&b, &[1, 2, 3]));
+        assert_ne!(conversation_key(&a, &[1, 2, 3]), conversation_key(&a, &[1, 2, 4]));
     }
 
     #[test]
