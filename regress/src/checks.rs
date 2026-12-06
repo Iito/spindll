@@ -609,6 +609,7 @@ impl Suite {
             })
         });
         self.chat_checks("server", &base, model, &logs);
+        self.prefix_checks(&base, model, &logs);
         self.check("server.load-unload", "/models/{id}/unload and /load swap the model out and back", |s| {
             let loaded = |s: &Suite| -> Result<Vec<String>> {
                 let (_, status) = http::get_json(&s.client, &format!("{base}/v1/status"))?;
@@ -693,6 +694,36 @@ impl Suite {
     }
 
     /// The chat checks that run against any served model, ids prefixed `group`.
+    /// GGUF prompt prefix reuse. A second question under the same long
+    /// system prompt should read only what it adds, and an exact repeat only
+    /// its last token, with the reply it gave before.
+    fn prefix_checks(&mut self, base: &str, model: &str, logs: &[PathBuf]) {
+        let url = format!("{base}/v1/chat/completions");
+        let system = long_system_prompt();
+        let ask = |s: &Suite, question: &str| -> Result<Asked> {
+            let body = json!({
+                "model": model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
+                "temperature": 0,
+                "max_tokens": 16,
+            });
+            let started = Instant::now();
+            let (status, reply) = http::post_json(&s.client, &url, &body)?;
+            Ok(Asked { status, reply, elapsed: started.elapsed() })
+        };
+        self.check("server.prefix-reuse", "a second question under the same system prompt reads only what it adds", |s| {
+            let first = ask(s, profile::CAPITAL_PROMPT)?;
+            let second = ask(s, "What is the capital of Japan? Answer with one word.")?;
+            let metrics = json!({"first_ms": first.elapsed.as_millis() as u64, "second_ms": second.elapsed.as_millis() as u64});
+            Ok(verdict(reuse_verdict(&second, "tokyo"), logs.to_vec()).metrics(metrics))
+        });
+        self.check("server.prefix-same", "an exact repeat reads one token and gives the same reply", |s| {
+            let before = ask(s, profile::CAPITAL_PROMPT)?;
+            let again = ask(s, profile::CAPITAL_PROMPT)?;
+            Ok(verdict(repeat_verdict(&before, &again), logs.to_vec()))
+        });
+    }
+
     fn chat_checks(&mut self, group: &str, base: &str, model: &str, logs: &[PathBuf]) {
         let chat = format!("{base}/v1/chat/completions");
         let question = json!([{"role": "user", "content": profile::CAPITAL_PROMPT}]);
@@ -1170,6 +1201,68 @@ fn short(text: &str) -> String {
     if flat.chars().count() > 60 { flat.chars().take(57).collect::<String>() + "..." } else { flat }
 }
 
+/// One chat request, as the prefix checks send it.
+struct Asked {
+    status: u16,
+    reply: Value,
+    elapsed: Duration,
+}
+
+impl Asked {
+    fn tokens(&self) -> (u64, u64) {
+        let usage = &self.reply["usage"];
+        (usage["prompt_tokens"].as_u64().unwrap_or(0), usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0))
+    }
+
+    fn text(&self) -> String {
+        http::chat_text(&self.reply).unwrap_or_default()
+    }
+}
+
+/// About 1,200 tokens of notes that every prefix check sends first.
+fn long_system_prompt() -> String {
+    let mut prompt = String::from("You are a quiz assistant. Answer with one word. Background notes:\n");
+    for i in 1..=40 {
+        prompt.push_str(&format!(
+            "Note {i}: card {i} in the archive lists a city, a river and a year, and was checked twice before filing.\n"
+        ));
+    }
+    prompt
+}
+
+/// A reply that answers with `want` and reused at least 80% of its prompt,
+/// which the shared system prompt makes up.
+fn reuse_verdict(asked: &Asked, want: &str) -> std::result::Result<String, String> {
+    if asked.status != 200 {
+        return Err(format!("HTTP {}", asked.status));
+    }
+    let (prompt, cached) = asked.tokens();
+    let text = asked.text();
+    if !text.to_lowercase().contains(want) {
+        return Err(format!("expected {want:?}, got {:?}", short(&text)));
+    }
+    if cached * 10 < prompt * 8 {
+        return Err(format!("reused {cached} of {prompt} prompt tokens"));
+    }
+    Ok(format!("reused {cached} of {prompt} prompt tokens, said {:?}", short(&text)))
+}
+
+/// A repeat that reused all its prompt but the last token and said what the
+/// request before it said.
+fn repeat_verdict(before: &Asked, again: &Asked) -> std::result::Result<String, String> {
+    if before.status != 200 || again.status != 200 {
+        return Err(format!("HTTP {} and {}", before.status, again.status));
+    }
+    let (prompt, cached) = again.tokens();
+    if cached + 1 != prompt {
+        return Err(format!("reused {cached} of {prompt} prompt tokens, not all but one"));
+    }
+    if again.text() != before.text() || again.text().is_empty() {
+        return Err(format!("said {:?}, then {:?}", short(&before.text()), short(&again.text())));
+    }
+    Ok(format!("reused {cached} of {prompt} prompt tokens, said {:?} both times", short(&again.text())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,5 +1339,33 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
         assert_eq!(names_the_fix(true, &said, pull).unwrap_err(), "the command succeeded");
         let rc5 = "Error: model file missing: /x/qwen2.5-0.5b-instruct-q4_k_m.gguf";
         assert!(names_the_fix(false, rc5, pull).unwrap_err().contains("model file missing"));
+    }
+
+    fn asked(prompt: u64, cached: Option<u64>, text: &str) -> Asked {
+        let mut usage = json!({"prompt_tokens": prompt});
+        if let Some(cached) = cached {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+        }
+        Asked {
+            status: 200,
+            reply: json!({"choices": [{"message": {"content": text}}], "usage": usage}),
+            elapsed: Duration::from_millis(30),
+        }
+    }
+
+    #[test]
+    fn a_second_question_must_reuse_the_shared_system_prompt() {
+        assert!(reuse_verdict(&asked(1210, Some(1190), "Tokyo"), "tokyo").is_ok());
+        // 0.10.0: no reuse, no details.
+        assert!(reuse_verdict(&asked(1210, None, "Tokyo"), "tokyo").unwrap_err().contains("reused 0 of 1210"));
+        assert!(reuse_verdict(&asked(1210, Some(1190), "Kyoto"), "tokyo").unwrap_err().contains("expected"));
+    }
+
+    #[test]
+    fn a_repeat_must_reuse_all_but_one_token_and_say_the_same() {
+        let before = asked(1205, Some(1180), "Paris");
+        assert!(repeat_verdict(&before, &asked(1205, Some(1204), "Paris")).is_ok());
+        assert!(repeat_verdict(&before, &asked(1205, Some(1180), "Paris")).unwrap_err().contains("not all but one"));
+        assert!(repeat_verdict(&before, &asked(1205, Some(1204), "Lyon")).unwrap_err().contains("then"));
     }
 }
