@@ -282,11 +282,17 @@ pub fn kv_bpt_from_mlx_config(config: &serde_json::Value) -> u64 {
             .get("num_key_value_heads")
             .and_then(|v| v.as_u64())
             .unwrap_or(n_heads);
-        let hidden = c.get("hidden_size")?.as_u64()?;
-        let head_dim = hidden.checked_div(n_heads).filter(|&d| d > 0)?;
-        Some(2 * n_layers * n_kv_heads * head_dim * 2)
+        // gemma-3 and Qwen3 name a head size hidden_size / heads gets wrong.
+        let head_dim = match c.get("head_dim").and_then(|v| v.as_u64()) {
+            Some(d) => d,
+            None => c.get("hidden_size")?.as_u64()?.checked_div(n_heads)?,
+        };
+        (head_dim > 0).then(|| 2 * n_layers * n_kv_heads * head_dim * 2)
     }
-    calc(config).unwrap_or(0)
+    // A vision model keeps its language model's settings in text_config.
+    calc(config)
+        .or_else(|| calc(config.get("text_config")?))
+        .unwrap_or(0)
 }
 
 /// Read `model_type` and `_name_or_path` from an MLX model's `config.json`.
@@ -491,7 +497,8 @@ mod tests {
         ]);
     }
 
-    /// Regression: locks KV math. Numbers from Qwen3-0.6B-4bit config.json.
+    /// Regression: locks KV math. Numbers from Qwen3-0.6B-4bit config.json,
+    /// whose heads are 128 wide, not hidden_size / heads = 64.
     #[test]
     fn kv_bpt_matches_qwen3_0_6b_shape() {
         let cfg = serde_json::json!({
@@ -499,9 +506,35 @@ mod tests {
             "num_attention_heads": 16,
             "num_key_value_heads": 8,
             "hidden_size": 1024,
+            "head_dim": 128,
         });
-        // 2 × 28 × 8 × 64 × 2 = 57344
-        assert_eq!(kv_bpt_from_mlx_config(&cfg), 57344);
+        // 2 × 28 × 8 × 128 × 2
+        assert_eq!(kv_bpt_from_mlx_config(&cfg), 114_688);
+    }
+
+    /// From the configs of mlx-community's 4-bit conversions.
+    #[test]
+    fn kv_bpt_reads_the_head_size_and_a_vision_models_text_config() {
+        let gemma_3_1b = serde_json::json!({
+            "num_hidden_layers": 26, "num_attention_heads": 4, "num_key_value_heads": 1,
+            "hidden_size": 1152, "head_dim": 256,
+        });
+        // 2 × 26 × 1 × 256 × 2, where hidden_size / heads would give 288.
+        assert_eq!(kv_bpt_from_mlx_config(&gemma_3_1b), 26_624);
+        let smolvlm_256m = serde_json::json!({
+            "model_type": "idefics3",
+            "text_config": {
+                "num_hidden_layers": 30, "num_attention_heads": 9, "num_key_value_heads": 3,
+                "hidden_size": 576, "head_dim": 64,
+            },
+        });
+        assert_eq!(kv_bpt_from_mlx_config(&smolvlm_256m), 23_040);
+        // No head_dim: hidden_size / heads, 896 / 14.
+        let qwen25_05b = serde_json::json!({
+            "num_hidden_layers": 24, "num_attention_heads": 14, "num_key_value_heads": 2,
+            "hidden_size": 896,
+        });
+        assert_eq!(kv_bpt_from_mlx_config(&qwen25_05b), 12_288);
     }
 
     #[test]

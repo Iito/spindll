@@ -49,18 +49,44 @@ pub fn shared_backend() -> &'static LlamaBackend {
     })
 }
 
-/// KV cache bytes per token for a loaded model — `2 * n_layer * n_head_kv *
-/// head_dim * 2` (K+V, fp16). Used for budget-aware n_ctx sizing and for
-/// estimating already-loaded KV usage during eviction.
+/// KV cache bytes per token for a loaded model: `n_layer * n_head_kv *
+/// (key head size + value head size) * 2` (fp16). Used for budget-aware n_ctx
+/// sizing and for estimating already-loaded KV usage during eviction.
 pub fn kv_bytes_per_token(model: &LlamaModel) -> u64 {
-    let n_layer = model.n_layer() as u64;
-    let n_head_kv = model.n_head_kv() as u64;
-    let n_head = model.n_head().max(1) as u64;
-    let n_embd = model.n_embd() as u64;
-    let head_dim = n_embd / n_head;
-    const KV: u64 = 2;
+    let arch = model.meta_val_str("general.architecture").unwrap_or_default();
+    let length = |kind: &str| {
+        model
+            .meta_val_str(&format!("{arch}.attention.{kind}_length"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    kv_bytes_per_token_pure(
+        model.n_layer() as u64,
+        model.n_head_kv() as u64,
+        model.n_embd() as u64,
+        model.n_head() as u64,
+        length("key"),
+        length("value"),
+    )
+}
+
+/// [`kv_bytes_per_token`] from the numbers. A head is n_embd / n_head wide
+/// unless the GGUF names its size (`{arch}.attention.key_length` and
+/// `value_length`, which llama.cpp reads too): gemma-3-1b's heads are 256
+/// wide where n_embd / n_head gives 288, and Qwen3-0.6B's 128 where it gives
+/// 64, so the plain division overestimated one and underestimated the other.
+fn kv_bytes_per_token_pure(
+    n_layer: u64,
+    n_head_kv: u64,
+    n_embd: u64,
+    n_head: u64,
+    key_length: Option<u64>,
+    value_length: Option<u64>,
+) -> u64 {
+    let key = key_length.unwrap_or(n_embd / n_head.max(1));
+    let value = value_length.unwrap_or(key);
     const FP16: u64 = 2;
-    KV * n_layer * n_head_kv * head_dim * FP16
+    n_layer * n_head_kv * (key + value) * FP16
 }
 
 /// Pure n_ctx sizing logic, separated from model loading for testability.
@@ -539,6 +565,21 @@ mod tests {
     const KV_BPT: u64 = 2 * 32 * 8 * 128 * 2; // 131_072 bytes
 
     #[test]
+    fn kv_size_uses_the_head_size_the_model_names() {
+        // Llama-3-8B names none and n_embd / n_head is right: 4096 / 32.
+        assert_eq!(kv_bytes_per_token_pure(32, 8, 4096, 32, None, None), KV_BPT);
+        // gemma-3-1b: 256-wide heads, where 1152 / 4 would say 288.
+        assert_eq!(kv_bytes_per_token_pure(26, 1, 1152, 4, Some(256), Some(256)), 26 * 512 * 2);
+        // Qwen3-0.6B: 128-wide heads, where 1024 / 16 would say 64.
+        assert_eq!(kv_bytes_per_token_pure(28, 8, 1024, 16, Some(128), Some(128)), 28 * 8 * 256 * 2);
+        // A value size the model doesn't name follows the key's.
+        assert_eq!(
+            kv_bytes_per_token_pure(2, 1, 64, 1, Some(192), None),
+            kv_bytes_per_token_pure(2, 1, 64, 1, Some(192), Some(192))
+        );
+    }
+
+    #[test]
     fn explicit_n_ctx_ignores_budget() {
         // User asked for 4096 — budget can only fit ~800 tokens; honour the request.
         let budget = KV_BPT * 800 + 8 * 1024 * 800;
@@ -605,5 +646,20 @@ mod tests {
             let total: usize = warm_up_batches(n_ctx).iter().sum();
             assert!(total <= n_ctx as usize, "n_ctx {n_ctx}: {total} tokens");
         }
+    }
+}
+
+#[cfg(test)]
+mod kv_size_model_tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_gguf_without_named_head_sizes_keeps_the_plain_division() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        let model = LlamaModel::load_from_file(shared_backend(), &path, &LlamaModelParams::default()).unwrap();
+        // 24 layers × 2 KV heads × (64 + 64) × 2 bytes, 896 / 14 = 64.
+        assert_eq!(kv_bytes_per_token(&model), 12_288);
     }
 }
