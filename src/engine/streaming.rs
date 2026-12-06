@@ -8,7 +8,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::{LlamaStateSeqFlags, SeqState};
 
 use super::kv_cache::{KvCache, load_state_from_disk, save_state_to_disk};
-use super::kv_ram_cache::KvRamCache;
+use super::kv_ram_cache::{Found, KvRamCache};
 use super::tools::{ToolChoice, ToolSpec};
 
 /// Sampling and generation parameters for a single inference request.
@@ -121,7 +121,7 @@ pub struct GenerateResult {
     pub completion_tokens: u32,
     /// Whether the KV cache was hit for this prompt.
     pub cache_hit: bool,
-    /// Prompt tokens a GGUF model kept from the request before it instead of
+    /// Prompt tokens a GGUF model kept from an earlier request instead of
     /// reading them again (see [`generate_streaming_live`]). 0 when nothing
     /// was reused.
     pub cached_tokens: u32,
@@ -299,6 +299,25 @@ fn sample_reply(
     Ok(completion_tokens)
 }
 
+/// What a context kept between requests holds for sequence 0.
+#[derive(Default)]
+pub(crate) struct Held {
+    /// The tokens its KV cache holds, in order: the last request's prompt,
+    /// then the reply decoded after it.
+    pub(crate) tokens: Vec<llama_cpp_2::token::LlamaToken>,
+    /// How many of `tokens` were that prompt.
+    pub(crate) prompt_len: usize,
+    /// Whether that prompt was cut to fit the context. The cut moves as a
+    /// chat grows, so no later prompt shares more than its first tokens.
+    pub(crate) truncated: bool,
+}
+
+impl Held {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Generate in a context kept open between requests. `held` lists the tokens
 /// its KV cache holds for sequence 0; the request keeps the KV state of the
 /// longest prefix its prompt shares with them ([`reuse_len`]), drops the
@@ -306,16 +325,19 @@ fn sample_reply(
 /// and every reply token decoded after it, ready for the next request.
 /// `can_trim` is false for models that can't drop part of a sequence.
 ///
-/// With `exact` given, a prompt the live context doesn't hold in full is
-/// looked up in the exact-match caches first, and a saved state restored, so
-/// a prompt sent through Prefill is found again after other conversations
-/// replaced the live one. A `prefill_only` request saves its prompt there.
+/// With `exact` given, a prompt the context doesn't hold in full starts from
+/// the state in the RAM tier it shares the most with ([`find_ram_prefix`]),
+/// or else from the disk tier's state for this exact prompt, if there is
+/// one. A request that keeps less than half of the last prompt is another
+/// conversation, so the one held is saved to the RAM tier before it goes
+/// ([`save_conversation`]). A `prefill_only` request saves its prompt to both
+/// tiers.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(prompt_tokens, cached_tokens, completion_tokens))]
-pub fn generate_streaming_live(
+pub(crate) fn generate_streaming_live(
     model: &LlamaModel,
     ctx: &mut LlamaContext,
-    held: &mut Vec<llama_cpp_2::token::LlamaToken>,
+    held: &mut Held,
     can_trim: bool,
     prompt: &str,
     params: &GenerateParams,
@@ -331,7 +353,7 @@ pub fn generate_streaming_live(
     let (tokens, truncated) = truncate_to_fit(tokens, n_ctx, params.max_tokens, 5);
     tracing::info!(original_tokens, kept = tokens.len(), n_ctx, truncated, "tokenized prompt");
 
-    let mut keep = reuse_len(held, &tokens, can_trim);
+    let mut keep = reuse_len(&held.tokens, &tokens, can_trim);
     // A sliding-window cache that isn't full-size (swa_full off) drops the
     // start of a sequence as it goes; then nothing held is a usable prefix.
     // A recurrent state sits at the sequence's last position, so this test
@@ -340,13 +362,55 @@ pub fn generate_streaming_live(
         keep = 0;
     }
     let exact = exact.filter(|caches| caches.cacheable());
+    let owner = exact.and_then(|caches| owner_of(caches.encryption_key));
+    // Find a better start before saving what's held, since saving can evict
+    // it; the handle found keeps its state alive either way.
+    let found = match exact {
+        Some(caches) if keep + 1 < tokens.len() => {
+            find_ram_prefix(caches, owner.as_ref(), keep, &tokens, can_trim, n_ctx)
+        }
+        _ => None,
+    };
+    if 2 * keep < held.prompt_len
+        && let Some(caches) = exact
+    {
+        save_conversation(ctx, caches, owner.as_ref(), held, can_trim);
+    }
     let mut exact_hit = false;
+    if let Some((rc, found)) = found {
+        let mut restored = restore_seq0(ctx, &found.state);
+        // As for the live context above: a state whose start a sliding window
+        // dropped can't be cut back to a prefix.
+        if restored && can_trim && found.score < found.tokens.len() && ctx.kv_cache_seq_pos_min(0) > 0 {
+            ctx.clear_kv_cache();
+            restored = false;
+        }
+        // A conversation this request continues lives on in the context, and
+        // is saved again when it goes; a state that can't be restored is no
+        // use to anyone.
+        if !restored || found.prompt_len.is_some_and(|len| 2 * found.score >= len) {
+            rc.remove(&found.key);
+        }
+        if restored {
+            tracing::info!(
+                saved_tokens = found.tokens.len(),
+                keep = found.score,
+                "restored a saved state from the RAM cache"
+            );
+            exact_hit = found.tokens.len() == tokens.len() && found.tokens.iter().zip(&tokens).all(|(a, b)| *a == b.0);
+            held.tokens = found.tokens.into_iter().map(llama_cpp_2::token::LlamaToken).collect();
+            keep = found.score;
+        } else {
+            held.clear();
+            keep = 0;
+        }
+    }
     if keep + 1 < tokens.len()
         && let Some(caches) = exact
     {
-        match restore_exact(ctx, caches, prompt, &tokens) {
+        match restore_exact_disk(ctx, caches, prompt, &tokens) {
             Exact::Hit => {
-                *held = tokens.clone();
+                held.tokens = tokens.clone();
                 keep = tokens.len() - 1;
                 exact_hit = true;
             }
@@ -357,7 +421,7 @@ pub fn generate_streaming_live(
             Exact::Untouched => {}
         }
     }
-    if keep < held.len() {
+    if keep < held.tokens.len() {
         // A partial removal can still fail; then start from an empty cache.
         let cut = keep > 0
             && ctx
@@ -368,9 +432,11 @@ pub fn generate_streaming_live(
             keep = 0;
         }
     }
-    held.truncate(keep);
+    held.tokens.truncate(keep);
+    held.prompt_len = tokens.len();
+    held.truncated = truncated;
 
-    let result = live_turn(model, ctx, held, &tokens, keep, params, &mut on_token);
+    let result = live_turn(model, ctx, &mut held.tokens, &tokens, keep, params, &mut on_token);
     match &result {
         // The KV cache holds exactly the prompt: keep it for later.
         Ok(_) if params.prefill_only && !exact_hit => {
@@ -432,12 +498,90 @@ fn live_turn(
     Ok(GenerateResult { completion_tokens, ..stats })
 }
 
-/// Snapshot sequence 0's KV state into the RAM cache.
-fn snapshot_to_ram(ctx: &LlamaContext, rc: &KvRamCache, hash: &str, tokens: &[i32]) {
+/// Snapshot sequence 0's KV state, which holds exactly a prompt's `tokens`,
+/// into the RAM cache: found by `hash`, and within `scope` by
+/// [`find_ram_prefix`].
+fn snapshot_to_ram(ctx: &LlamaContext, rc: &KvRamCache, hash: &str, scope: &str, tokens: &[i32]) {
     match ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
-        Ok(state) => rc.insert(hash, state, tokens),
+        Ok(state) => rc.insert_in_scope(hash, scope, state, tokens),
         Err(e) => tracing::warn!(error = %e, "kv ram cache: snapshot failed, skipping insert"),
     }
+}
+
+/// A hash of a caller's encryption key: what keeps callers' prefixes apart.
+pub(crate) fn owner_of(encryption_key: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    encryption_key.map(|key| sha2::Sha256::digest(key).into())
+}
+
+/// Save what a context holds for sequence 0, `held`, to the RAM tier as a
+/// conversation `owner` can pick up again ([`find_ram_prefix`]): one this
+/// context is about to drop for another.
+pub(crate) fn save_conversation(
+    ctx: &LlamaContext,
+    caches: &ExactCaches,
+    owner: Option<&[u8; 32]>,
+    held: &Held,
+    can_trim: bool,
+) {
+    let Some(rc) = caches.ram else {
+        return;
+    };
+    // Too short to be worth a copy. A prompt cut to fit moves its cut every
+    // turn, so no later prompt can pick the conversation up. Without a digest
+    // an entry could be restored into other weights. And a sliding window
+    // that dropped the sequence's start leaves less than `held` in the cache.
+    if held.tokens.len() < MIN_PREFIX_REUSE
+        || held.truncated
+        || caches.model_digest.is_empty()
+        || (can_trim && ctx.kv_cache_seq_pos_min(0) > 0)
+    {
+        return;
+    }
+    // Counting the bytes copies nothing; a state the budget can't hold would
+    // be copied only to be dropped.
+    let bytes = ctx.state_seq_get_size_ext(0, LlamaStateSeqFlags::empty());
+    if !rc.fits(bytes as u64) {
+        tracing::debug!(bytes, "kv ram cache: conversation larger than the budget, not saved");
+        return;
+    }
+    let ids: Vec<i32> = held.tokens.iter().map(|t| t.0).collect();
+    match ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
+        Ok(state) => {
+            tracing::debug!(tokens = ids.len(), "kv ram cache: saved a conversation");
+            rc.insert_conversation(&caches.scope(owner), state, &ids, held.prompt_len);
+        }
+        Err(e) => tracing::warn!(error = %e, "kv ram cache: snapshot failed, conversation not saved"),
+    }
+}
+
+/// The state in the RAM tier, among those `owner` saved for this model, that
+/// lets `tokens` keep the longest prefix ([`reuse_len`]), with the cache it
+/// came from. It must keep at least [`MIN_PREFIX_REUSE`] tokens more than
+/// the `keep` the context offers now, and fit a context of `n_ctx`. The
+/// caller restores it and cuts it back to the shared prefix.
+fn find_ram_prefix<'a>(
+    caches: &ExactCaches<'a>,
+    owner: Option<&[u8; 32]>,
+    keep: usize,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+    can_trim: bool,
+    n_ctx: u32,
+) -> Option<(&'a KvRamCache, Found<SeqState>)> {
+    let rc = caches.ram?;
+    let ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+    let floor = keep + MIN_PREFIX_REUSE;
+    let found = rc.lookup_best(&caches.scope(owner), floor, |saved| {
+        let reuse = reuse_len(saved, &ids, can_trim);
+        // Copying a state in costs far less than reading its tokens, but
+        // not nothing: a long one has to save an eighth of its length.
+        if saved.len() > n_ctx as usize || reuse < floor || (reuse - keep) * 8 < saved.len() {
+            0
+        } else {
+            reuse
+        }
+    })?;
+    Some((rc, found))
 }
 
 /// Restore a RAM snapshot into sequence 0. `state_seq_set` gives llama.cpp the
@@ -455,9 +599,11 @@ fn restore_seq0(ctx: &mut LlamaContext, state: &SeqState) -> bool {
     }
 }
 
-/// The exact-match KV caches, an in-memory tier and a disk tier, each
-/// optional, and what keys their entries: a prompt found in one restores its
-/// saved state instead of being read.
+/// The KV caches, an in-memory tier and a disk tier, each optional, and what
+/// keys their entries. A prompt found in one restores its saved state instead
+/// of being read: the disk tier matches whole prompts, and the in-memory tier
+/// also finds a saved prompt or conversation by the longest prefix it shares
+/// with a request ([`find_ram_prefix`]).
 pub struct ExactCaches<'a> {
     pub disk: Option<&'a KvCache>,
     pub ram: Option<&'a KvRamCache>,
@@ -484,6 +630,17 @@ impl ExactCaches<'_> {
 
     fn ram_hash(&self, prompt: &str) -> String {
         KvRamCache::hash_key(prompt, self.model_name, self.model_digest, self.encryption_key)
+    }
+
+    /// The RAM tier scope of this model's entries for the caller `owner`
+    /// ([`owner_of`]).
+    fn scope(&self, owner: Option<&[u8; 32]>) -> String {
+        KvRamCache::scope_key(self.model_name, self.model_digest, owner)
+    }
+
+    /// The scope of the caller these caches are for.
+    fn own_scope(&self) -> String {
+        self.scope(owner_of(self.encryption_key).as_ref())
     }
 }
 
@@ -517,6 +674,16 @@ fn restore_exact(
         }
         return Exact::Cleared;
     }
+    restore_exact_disk(ctx, caches, prompt, tokens)
+}
+
+/// The disk half of [`restore_exact`].
+fn restore_exact_disk(
+    ctx: &mut LlamaContext,
+    caches: &ExactCaches,
+    prompt: &str,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+) -> Exact {
     let Some(disk) = caches.disk else {
         return Exact::Untouched;
     };
@@ -542,7 +709,8 @@ fn restore_exact(
     match loaded {
         Some(cached_tokens) if cached_tokens == tokens => {
             if let Some(rc) = caches.ram {
-                snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &token_ids);
+                let token_ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+                snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &caches.own_scope(), &token_ids);
             }
             Exact::Hit
         }
@@ -565,7 +733,7 @@ fn save_exact(
 ) {
     if let Some(rc) = caches.ram {
         let token_ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
-        snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &token_ids);
+        snapshot_to_ram(ctx, rc, &caches.ram_hash(prompt), &caches.own_scope(), &token_ids);
     }
     let Some(disk) = caches.disk else {
         return;
@@ -996,7 +1164,7 @@ mod prefix_reuse_tests {
     fn live(
         model: &LlamaModel,
         ctx: &mut LlamaContext,
-        held: &mut Vec<llama_cpp_2::token::LlamaToken>,
+        held: &mut Held,
         prompt: &str,
     ) -> (GenerateResult, String) {
         let mut out = String::new();
@@ -1013,7 +1181,7 @@ mod prefix_reuse_tests {
     fn a_second_question_reads_only_what_it_adds_and_answers_as_a_fresh_context_does() {
         let model = small_model();
         let mut ctx = context(&model);
-        let mut held = Vec::new();
+        let mut held = Held::default();
 
         let (first, _) = live(&model, &mut ctx, &mut held, &chat("What is the capital of France?"));
         assert_eq!(first.cached_tokens, 0);
@@ -1029,8 +1197,9 @@ mod prefix_reuse_tests {
         assert!(second.cache_hit);
         assert_eq!(reply, fresh(&model, &second_prompt));
         // `held` lists the prompt and the reply tokens that went into the cache.
-        assert_eq!(&held[..b.len()], &b[..]);
-        assert_eq!(held.len(), b.len() + second.completion_tokens as usize);
+        assert_eq!(&held.tokens[..b.len()], &b[..]);
+        assert_eq!(held.tokens.len(), b.len() + second.completion_tokens as usize);
+        assert_eq!(held.prompt_len, b.len());
     }
 
     #[test]
@@ -1038,7 +1207,7 @@ mod prefix_reuse_tests {
     fn an_exact_repeat_reads_one_token_and_gives_the_same_reply() {
         let model = small_model();
         let mut ctx = context(&model);
-        let mut held = Vec::new();
+        let mut held = Held::default();
         let prompt = chat("What is the capital of Italy?");
         let (cold, first) = live(&model, &mut ctx, &mut held, &prompt);
         let (warm, again) = live(&model, &mut ctx, &mut held, &prompt);
@@ -1051,7 +1220,7 @@ mod prefix_reuse_tests {
     fn an_unrelated_prompt_starts_from_an_empty_cache() {
         let model = small_model();
         let mut ctx = context(&model);
-        let mut held = Vec::new();
+        let mut held = Held::default();
         live(&model, &mut ctx, &mut held, &chat("What is the capital of Spain?"));
         let other = "<|im_start|>user\nName one prime number.<|im_end|>\n<|im_start|>assistant\n";
         let (stats, reply) = live(&model, &mut ctx, &mut held, other);

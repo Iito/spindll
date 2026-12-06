@@ -12,14 +12,13 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::token::LlamaToken;
 #[cfg(feature = "vision")]
 use llama_cpp_2::mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText, mtmd_default_marker};
 #[cfg(feature = "vision")]
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::engine::streaming::{
-    ExactCaches, GenerateParams, GenerateResult, generate_streaming, generate_streaming_live,
+    ExactCaches, GenerateParams, GenerateResult, Held, generate_streaming, generate_streaming_live, owner_of,
 };
 use crate::engine::apply_chat_template_with_fallback;
 use crate::engine::tools::{ToolChoice, ToolSpec};
@@ -280,8 +279,8 @@ struct LiveContext {
     /// always dropped first, and a context reaches its model only through
     /// llama.cpp's own pointer, which moving the Rust struct doesn't change.
     ctx: LlamaContext<'static>,
-    /// What the KV cache holds for sequence 0, in order.
-    held: Vec<LlamaToken>,
+    /// What the KV cache holds for sequence 0.
+    held: Held,
     /// A hash of the encryption key of the caller these tokens came from, so
     /// one caller never reuses (or times) another caller's prefix.
     owner: Option<[u8; 32]>,
@@ -335,10 +334,10 @@ impl LlamaCppModel {
     }
 
     /// Run a request in the live context, reusing the longest prefix it
-    /// shares with the request before, or a state `exact` saved for this very
-    /// prompt. `None`, having done nothing, when prefix reuse is off or
-    /// another request is using the context: the caller then runs it in a
-    /// fresh one.
+    /// shares with the request before, or a state `exact` saved
+    /// (`generate_streaming_live`). `None`, having done nothing, when prefix
+    /// reuse is off or another request is using the context: the caller then
+    /// runs it in a fresh one.
     pub(crate) fn try_generate_live(
         &self,
         prompt: &str,
@@ -350,6 +349,7 @@ impl LlamaCppModel {
         if !self.prefix_reuse.load(Ordering::Relaxed) {
             return None;
         }
+        let owner = owner_of(encryption_key);
         let mut slot = match self.live.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::WouldBlock) => return None,
@@ -361,10 +361,8 @@ impl LlamaCppModel {
                 slot
             }
         };
-        let owner = encryption_key.map(|key| {
-            use sha2::Digest;
-            sha2::Sha256::digest(key).into()
-        });
+        // Another caller's conversation isn't saved for them here: this
+        // request would wait on the copy, which tells it how long theirs was.
         if let Some(live) = slot.as_mut()
             && live.owner != owner
         {
@@ -403,14 +401,14 @@ impl LlamaCppModel {
     /// How many tokens the live context holds, if there is one.
     #[cfg(test)]
     pub(crate) fn live_len(&self) -> Option<usize> {
-        self.live.lock().unwrap().as_ref().map(|live| live.held.len())
+        self.live.lock().unwrap().as_ref().map(|live| live.held.tokens.len())
     }
 
     fn new_live_context(&self, owner: Option<[u8; 32]>) -> anyhow::Result<LiveContext> {
         let ctx = self.new_context()?;
         // SAFETY: see `LiveContext::ctx`.
         let ctx = unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(ctx) };
-        Ok(LiveContext { ctx, held: Vec::new(), owner })
+        Ok(LiveContext { ctx, held: Held::default(), owner })
     }
 
     /// A context sized for this model's requests.
