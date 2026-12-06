@@ -1996,6 +1996,47 @@ mod prefix_reuse_tests {
         assert_eq!(live_len(&mgr), None, "the live context outlived the embedding context");
     }
 
+    /// A hybrid model (attention plus short convolutions), which can't cut
+    /// a sequence back.
+    fn hybrid_gguf() -> PathBuf {
+        let p = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/LiquidAI/LFM2-350M-GGUF/LFM2-350M-Q4_K_M.gguf");
+        assert!(p.exists(), "model not found: {} (spindll pull LiquidAI/LFM2-350M-GGUF)", p.display());
+        p
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_hybrid_model_keeps_a_prompt_its_next_one_extends() {
+        let first = "You answer geography questions with the name of one city, then stop.\n\
+            Q: What is the capital of France?\nA:";
+        let second = format!("{first} Paris\nQ: What is the capital of Japan?\nA:");
+        let mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.load_model("h", &hybrid_gguf(), None).unwrap();
+        let prefill = GenerateParams { prefill_only: true, ..params() };
+        let held = mgr.generate("h", first, &prefill, None, |_| true).unwrap();
+        let mut warm = String::new();
+        let next = mgr
+            .generate("h", &second, &params(), None, |piece| {
+                warm.push_str(piece);
+                true
+            })
+            .unwrap();
+        assert_eq!(next.cached_tokens, held.prompt_tokens, "the second prompt extends the first");
+
+        let mut cold_mgr = ModelManager::new(1024, None, 0).unwrap();
+        cold_mgr.set_prefix_reuse(false);
+        cold_mgr.load_model("h", &hybrid_gguf(), None).unwrap();
+        let mut cold = String::new();
+        cold_mgr
+            .generate("h", &second, &params(), None, |piece| {
+                cold.push_str(piece);
+                true
+            })
+            .unwrap();
+        assert_eq!(warm, cold, "the kept state answered differently");
+    }
+
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored
     fn with_prefix_reuse_off_every_prompt_is_read_in_full() {
@@ -2008,3 +2049,4 @@ mod prefix_reuse_tests {
         assert!(ask(&mgr, "What is the capital of Peru?", None).cached_tokens > 0);
     }
 }
+
