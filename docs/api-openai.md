@@ -34,7 +34,7 @@ curl http://localhost:8080/v1/models
       "context_length": 131072,
       "format": "gguf",
       "size_bytes": 4920000000,
-      "capabilities": {"chat": true, "completions": true, "embeddings": true}
+      "capabilities": {"chat": true, "completions": true, "embeddings": true, "vision": false}
     }
   ]
 }
@@ -48,7 +48,7 @@ Each item has the standard `id`, `object`, `created` (when the model was downloa
 | `context_length` | Trained context size from the registry, not the loaded size. Omitted when 0, which is always the case for MLX |
 | `format` | `"gguf"` or `"mlx"` |
 | `size_bytes` | Size on disk |
-| `capabilities` | `chat`, `completions` and `embeddings` are `true` for every model; nothing checks what the model supports |
+| `capabilities` | `chat`, `completions` and `embeddings` are `true` for every model; nothing checks what the model supports. `vision` is `true` when the model takes images: a GGUF with a projector (`mmproj`) beside it, or an MLX model whose `config.json` has a `vision_config`. It is always `false` on a build without the `vision` feature |
 
 ## GET /v1/models/{id}
 

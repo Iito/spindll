@@ -33,7 +33,8 @@ curl http://localhost:8080/models
     "model_name": "Llama 3.1 8B Instruct",
     "description": "",
     "architecture": "llama",
-    "context_length": 8192
+    "context_length": 8192,
+    "vision": false
   },
   {
     "name": "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit",
@@ -44,7 +45,8 @@ curl http://localhost:8080/models
     "model_name": "",
     "description": "",
     "architecture": "llama",
-    "context_length": 0
+    "context_length": 0,
+    "vision": false
   }
 ]
 ```
@@ -57,6 +59,7 @@ curl http://localhost:8080/models
 | `architecture` | `general.architecture` (GGUF) or `model_type` from `config.json` (MLX) |
 | `context_length` | Trained context size from GGUF metadata, 0 for MLX. A loaded model reports its effective size instead, capped by `--ctx-size` |
 | `loaded` | Whether the model is currently in memory |
+| `vision` | Whether the model takes images: a GGUF with a projector (`mmproj`) beside it, or an MLX model whose `config.json` has a `vision_config`. Always `false` on a build without the `vision` feature |
 
 This endpoint has no `format`, `base_model` or `display_name`. The gRPC `List` RPC returns all three, and `GET /v1/models` returns `format`.
 

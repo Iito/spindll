@@ -163,6 +163,10 @@ message ModelInfo {
   // variants from the same repo (e.g. "Qwen/...-GGUF (q4_k_m)" vs
   // "Qwen/...-GGUF (fp16)") so picker labels don't collide.
   string display_name = 14;
+  // Whether the model takes images: a GGUF with a projector, or an MLX model
+  // whose config.json has a vision_config. Always false on a build without
+  // the vision feature.
+  bool vision = 15;
 }
 
 message LoadRequest {

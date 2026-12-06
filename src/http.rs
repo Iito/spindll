@@ -243,6 +243,7 @@ struct ModelInfo {
     description: String,
     architecture: String,
     context_length: u32,
+    vision: bool,
 }
 
 async fn models(State(state): State<AppState>) -> impl IntoResponse {
@@ -285,6 +286,7 @@ async fn models(State(state): State<AppState>) -> impl IntoResponse {
                 description: entry.description.clone(),
                 architecture: entry.architecture.clone(),
                 context_length,
+                vision: takes_images(entry),
             }
         })
         .collect();
@@ -571,6 +573,7 @@ async fn oai_models(State(state): State<AppState>) -> impl IntoResponse {
                     chat: true,
                     completions: true,
                     embeddings: entry.format == crate::model_store::registry::ModelFormat::Gguf || entry.format == crate::model_store::registry::ModelFormat::Mlx,
+                    vision: takes_images(entry),
                 }),
             }
         })
@@ -608,6 +611,13 @@ struct ModelCapabilities {
     chat: bool,
     completions: bool,
     embeddings: bool,
+    vision: bool,
+}
+
+/// Whether a chat with an image works on this model here: the model takes
+/// images and this build has the `vision` feature.
+fn takes_images(entry: &crate::model_store::registry::ModelEntry) -> bool {
+    cfg!(feature = "vision") && entry.takes_images()
 }
 
 async fn oai_model_config(
@@ -647,6 +657,7 @@ async fn oai_model_config(
                     chat: true,
                     completions: true,
                     embeddings: true,
+                    vision: takes_images(entry),
                 }),
             };
             Json(model_info).into_response()
@@ -2105,6 +2116,54 @@ pub(crate) mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn model_lists_say_which_models_take_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mgr) = setup_store_and_manager(dir.path());
+        // An MLX vision model beside the text GGUF the setup registers.
+        let vlm_dir = store.models_dir().join("mlx-community/SmolVLM-256M-Instruct-4bit");
+        std::fs::create_dir_all(&vlm_dir).unwrap();
+        std::fs::write(vlm_dir.join("config.json"), r#"{"model_type": "idefics3", "vision_config": {"image_size": 512}}"#).unwrap();
+        let mut reg = Registry::load(&store.registry_path()).unwrap();
+        reg.add("mlx-community/SmolVLM-256M-Instruct-4bit".into(), ModelEntry {
+            repo: "mlx-community/SmolVLM-256M-Instruct-4bit".into(),
+            filename: String::new(),
+            path: vlm_dir,
+            size_bytes: 1,
+            downloaded_at: 1,
+            digest: String::new(),
+            model_name: String::new(),
+            description: String::new(),
+            architecture: "idefics3".into(),
+            context_length: 0,
+            metadata_read: true,
+            format: ModelFormat::Mlx,
+            base_model: String::new(),
+            source: ModelSource::HfSourceDownloaded,
+            mmproj_path: None,
+        });
+        reg.save(&store.registry_path()).unwrap();
+        let app = router(mgr, store);
+        let get = |uri: &str| axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let vision_build = cfg!(feature = "vision");
+
+        let resp = app.clone().oneshot(get("/models")).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let flag = |name: &str| body.as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["vision"].clone();
+        assert_eq!(flag("test-org/test-model/model.gguf"), false);
+        assert_eq!(flag("mlx-community/SmolVLM-256M-Instruct-4bit"), vision_build);
+
+        let resp = app.clone().oneshot(get("/v1/models")).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let flag = |id: &str| body["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["capabilities"]["vision"].clone();
+        assert_eq!(flag("test-org/test-model/model.gguf"), false);
+        assert_eq!(flag("mlx-community/SmolVLM-256M-Instruct-4bit"), vision_build);
+
+        let resp = app.oneshot(get("/v1/models/mlx-community%2FSmolVLM-256M-Instruct-4bit")).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["capabilities"]["vision"], vision_build);
     }
 
     #[tokio::test]
