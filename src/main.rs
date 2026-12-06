@@ -474,6 +474,11 @@ fn bench_by_format(
         mmproj_path: None,
     };
     let model = backend.load_model(path, load_params)?;
+    // Every run reads its prompt in full, as the MLX leg does: with prefix
+    // reuse, a GGUF run after the warm-up would read one token.
+    if let Some(llama) = model.as_any().downcast_ref::<spindll::backend::llamacpp::LlamaCppModel>() {
+        llama.set_prefix_reuse(false);
+    }
     let params = spindll::engine::GenerateParams {
         max_tokens,
         ..Default::default()
