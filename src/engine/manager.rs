@@ -740,15 +740,8 @@ impl ModelManager {
 
         let req = BatchRequest {
             prompt: prompt.to_string(),
-            params: GenerateParams {
-                max_tokens: params.max_tokens,
-                temperature: params.temperature,
-                top_p: params.top_p,
-                top_k: params.top_k,
-                seed: params.seed,
-                prefill_only: params.prefill_only,
-                ..Default::default()
-            },
+            // All of them: the tool-call grammar too.
+            params: params.clone(),
             response_tx: resp_tx,
         };
 

@@ -228,7 +228,8 @@ fn try_accept(
         }
     };
 
-    let tokens = model.vocab().tokenize(req.prompt.as_bytes(), true, true); // add_special, parse_special
+    // As on the other paths: a chat template's own <bos> isn't doubled.
+    let tokens = super::streaming::tokenize_prompt(model, &req.prompt);
     if tokens.is_empty() {
         let _ = req.response_tx.blocking_send(BatchEvent::Error(
             "prompt produced no tokens".into(),
@@ -245,12 +246,20 @@ fn try_accept(
         tracing::warn!(limit = per_seq_ctx, kept = tokens.len(), "truncating input prompt");
     }
 
-    let sampler = LlamaSampler::chain_simple([
+    let base = [
         LlamaSampler::temp(req.params.temperature),
         LlamaSampler::top_k(req.params.top_k),
         LlamaSampler::top_p(req.params.top_p, 1),
         LlamaSampler::dist(req.params.seed),
-    ]);
+    ];
+    // A tool-call grammar goes first, as on the other paths, so a forced
+    // tool call comes out valid on a batch slot too.
+    #[cfg(feature = "grammar")]
+    let sampler = LlamaSampler::chain_simple(
+        super::streaming::grammar_sampler(model, &req.params).into_iter().chain(base),
+    );
+    #[cfg(not(feature = "grammar"))]
+    let sampler = LlamaSampler::chain_simple(base);
 
     slots.insert(seq_id, Slot {
         seq_id,
