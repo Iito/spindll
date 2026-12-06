@@ -942,6 +942,9 @@ fn oai_usage(stats: &crate::engine::GenerateResult, reasoning_pieces: u32) -> se
         "completion_tokens": stats.completion_tokens,
         "total_tokens": stats.prompt_tokens + stats.completion_tokens,
     });
+    if stats.cached_tokens > 0 {
+        usage["prompt_tokens_details"] = serde_json::json!({ "cached_tokens": stats.cached_tokens });
+    }
     if reasoning_pieces > 0 {
         usage["completion_tokens_details"] =
             serde_json::json!({ "reasoning_tokens": reasoning_pieces });
@@ -1512,11 +1515,7 @@ async fn oai_completions(
                         "text": text,
                         "finish_reason": "stop",
                     }],
-                    "usage": {
-                        "prompt_tokens": stats.prompt_tokens,
-                        "completion_tokens": stats.completion_tokens,
-                        "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                    }
+                    "usage": oai_usage(&stats, 0),
                 }))
                 .into_response()
             }
@@ -2723,5 +2722,22 @@ mod web_access_tests {
     async fn clients_that_send_neither_header_still_work() {
         let (_dir, app) = app(None);
         assert_eq!(send(app, "GET", &[]).await.status(), 200);
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::engine::GenerateResult;
+
+    #[test]
+    fn usage_names_the_prompt_tokens_kept_from_the_request_before() {
+        let reused = GenerateResult { prompt_tokens: 40, completion_tokens: 3, cache_hit: true, cached_tokens: 32 };
+        let usage = oai_usage(&reused, 0);
+        assert_eq!(usage["prompt_tokens"], 40);
+        assert_eq!(usage["total_tokens"], 43);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 32);
+        let fresh = GenerateResult { prompt_tokens: 40, completion_tokens: 3, ..Default::default() };
+        assert!(oai_usage(&fresh, 0).get("prompt_tokens_details").is_none());
     }
 }

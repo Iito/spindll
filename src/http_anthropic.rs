@@ -564,7 +564,7 @@ pub(crate) async fn anthropic_messages(
                         for (i, block) in content.iter().enumerate() {
                             stream_block(&tx, i, block);
                         }
-                        finish_stream(&tx, stop_reason, stop_sequence.as_deref(), stats.prompt_tokens, stats.completion_tokens);
+                        finish_stream(&tx, stop_reason, stop_sequence.as_deref(), &stats);
                     }
                     Err(e) => {
                         let _ = tx.blocking_send(Ok(sse_named("error", &anth_error_body("api_error", &e.to_string()))));
@@ -631,7 +631,7 @@ pub(crate) async fn anthropic_messages(
                         } else {
                             "end_turn"
                         };
-                        finish_stream(&tx, stop_reason, stop_hit.as_deref(), stats.prompt_tokens, stats.completion_tokens);
+                        finish_stream(&tx, stop_reason, stop_hit.as_deref(), &stats);
                     }
                     Err(e) => {
                         let _ = tx.blocking_send(Ok(sse_named("error", &anth_error_body("api_error", &e.to_string()))));
@@ -670,10 +670,7 @@ pub(crate) async fn anthropic_messages(
                     "content": content,
                     "stop_reason": stop_reason,
                     "stop_sequence": stop_sequence,
-                    "usage": {
-                        "input_tokens": stats.prompt_tokens,
-                        "output_tokens": stats.completion_tokens,
-                    }
+                    "usage": anth_usage(&stats),
                 }))
                 .into_response()
             }
@@ -755,17 +752,29 @@ fn stream_block(
     }))));
 }
 
+/// Anthropic's `usage`: `input_tokens` counts only what was read anew, and
+/// `cache_read_input_tokens` the prompt prefix kept from the request before.
+fn anth_usage(stats: &crate::engine::GenerateResult) -> Value {
+    let mut usage = json!({
+        "input_tokens": stats.prompt_tokens.saturating_sub(stats.cached_tokens),
+        "output_tokens": stats.completion_tokens,
+    });
+    if stats.cached_tokens > 0 {
+        usage["cache_read_input_tokens"] = json!(stats.cached_tokens);
+    }
+    usage
+}
+
 fn finish_stream(
     tx: &tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
     stop_reason: &str,
     stop_sequence: Option<&str>,
-    input_tokens: u32,
-    output_tokens: u32,
+    stats: &crate::engine::GenerateResult,
 ) {
     let _ = tx.blocking_send(Ok(sse_named("message_delta", &json!({
         "type": "message_delta",
         "delta": { "stop_reason": stop_reason, "stop_sequence": stop_sequence },
-        "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
+        "usage": anth_usage(stats),
     }))));
     let _ = tx.blocking_send(Ok(sse_named("message_stop", &json!({ "type": "message_stop" }))));
 }
@@ -1045,5 +1054,22 @@ mod tests {
             ]}]
         })).await;
         assert_eq!(status, 400);
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::engine::GenerateResult;
+
+    #[test]
+    fn input_tokens_count_only_what_was_read_anew() {
+        let reused = GenerateResult { prompt_tokens: 40, completion_tokens: 3, cache_hit: true, cached_tokens: 32 };
+        assert_eq!(
+            anth_usage(&reused),
+            json!({"input_tokens": 8, "output_tokens": 3, "cache_read_input_tokens": 32})
+        );
+        let fresh = GenerateResult { prompt_tokens: 40, completion_tokens: 3, ..Default::default() };
+        assert_eq!(anth_usage(&fresh), json!({"input_tokens": 40, "output_tokens": 3}));
     }
 }
