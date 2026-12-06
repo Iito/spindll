@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **The model lists say which models take images** — `vision` on the HTTP `/models` entries and the gRPC `ModelInfo`, and `capabilities.vision` on `/v1/models`: true for a GGUF with a projector beside it and for an MLX model whose `config.json` has a `vision_config`, and false on builds without the `vision` feature. Nothing marked MLX vision models before, since the registry's projector path covers GGUF only, so a client couldn't tell a text-only MLX model from a vision one, and an image sent to a text-only model failed only once it reached generation. `ModelEntry::takes_images()` gives library users the same answer.
+
 ### Fixed
 
 - **The KV cache estimate uses the head size a model names** — spindll sized a model's KV cache with n_embd / n_head as the head size, which is wrong for models that name their own: gemma-3-1b's heads are 256 wide, not 288, and Qwen3-0.6B's are 128, not 64. It overestimated gemma-3's KV cache, so it picked a smaller context than fit and evicted models early, and underestimated Qwen3's, so it could pick a context that didn't fit in memory. GGUF models now use the head sizes their metadata names, as llama.cpp does, and MLX models the `head_dim` in config.json. MLX vision models, whose language settings sit under `text_config`, were counted as needing no KV memory at all; SmolVLM-256M now counts 23,040 bytes per token.

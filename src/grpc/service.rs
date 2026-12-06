@@ -406,6 +406,7 @@ impl Spindll for SpindllService {
                     format: format.to_string(),
                     base_model: entry.base_model.clone(),
                     display_name: crate::model_store::display_name(key, entry),
+                    vision: cfg!(feature = "vision") && entry.takes_images(),
                 }
             })
             .collect();
@@ -711,6 +712,40 @@ mod tests {
         assert_eq!(mlx.base_model, "llama3.1-8b");
 
         assert!(!resp.prefer_format.is_empty());
+        assert!(!gguf.vision && !mlx.vision, "no projector, no config.json: no images");
+    }
+
+    #[tokio::test]
+    async fn list_says_an_mlx_vision_model_takes_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(Some(dir.path().to_path_buf()));
+        let vlm_dir = store.models_dir().join("mlx-community/SmolVLM-256M-Instruct-4bit");
+        std::fs::create_dir_all(&vlm_dir).unwrap();
+        std::fs::write(vlm_dir.join("config.json"), r#"{"vision_config": {"image_size": 512}}"#).unwrap();
+        let mut reg = Registry::load(&store.registry_path()).unwrap();
+        reg.add("mlx-community/SmolVLM-256M-Instruct-4bit".into(), ModelEntry {
+            repo: "mlx-community/SmolVLM-256M-Instruct-4bit".into(),
+            filename: String::new(),
+            path: vlm_dir,
+            size_bytes: 1,
+            downloaded_at: 1,
+            digest: String::new(),
+            model_name: String::new(),
+            description: String::new(),
+            architecture: String::new(),
+            context_length: 0,
+            metadata_read: true,
+            format: ModelFormat::Mlx,
+            base_model: String::new(),
+            source: ModelSource::HfSourceDownloaded,
+            mmproj_path: None,
+        });
+        reg.save(&store.registry_path()).unwrap();
+
+        let mgr = Arc::new(ModelManager::with_backends(vec![Box::new(FakeBackend)], 0));
+        let svc = SpindllService::new(mgr, Arc::new(store));
+        let resp = svc.list(Request::new(ListRequest {})).await.unwrap().into_inner();
+        assert_eq!(resp.models[0].vision, cfg!(feature = "vision"));
     }
 
     /// A backend whose model replies with `tokens` tokens, or its whole

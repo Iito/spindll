@@ -450,22 +450,7 @@ impl ModelStore {
     pub fn resolve_mmproj_path(&self, model: &str) -> anyhow::Result<Option<PathBuf>> {
         let key = self.resolve_key(model)?;
         let reg = registry::Registry::load(&self.registry_path())?;
-        let entry = &reg.models[&key];
-
-        // Return stored path if present and still exists on disk.
-        if let Some(ref stored) = entry.mmproj_path
-            && stored.exists() {
-                return Ok(Some(stored.clone()));
-            }
-
-        // Auto-discover: scan the directory the model lives in.
-        if let Some(search_dir) = projector_search_dir(entry)
-            && search_dir.is_dir()
-            && let Some(found) = discover_mmproj(&search_dir) {
-                return Ok(Some(found));
-            }
-
-        Ok(None)
+        Ok(entry_mmproj(&reg.models[&key]))
     }
 
     /// Everything a load needs about a model, from one registry read.
@@ -956,6 +941,43 @@ fn projector_search_dir(entry: &registry::ModelEntry) -> Option<PathBuf> {
     }
 }
 
+/// The projector `entry` loads with: its recorded `mmproj_path` while that
+/// file exists, else the first `*mmproj*.gguf` in its search directory.
+fn entry_mmproj(entry: &registry::ModelEntry) -> Option<PathBuf> {
+    if let Some(stored) = &entry.mmproj_path
+        && stored.exists() {
+            return Some(stored.clone());
+        }
+    let search_dir = projector_search_dir(entry)?;
+    if !search_dir.is_dir() {
+        return None;
+    }
+    discover_mmproj(&search_dir)
+}
+
+impl registry::ModelEntry {
+    /// Whether this model takes images: a GGUF with a projector to load (see
+    /// [`ModelStore::resolve_mmproj_path`]), or an MLX model whose
+    /// config.json describes a vision tower (`vision_config`). The model
+    /// lists report it as `vision`, on builds with the `vision` feature.
+    pub fn takes_images(&self) -> bool {
+        match self.format {
+            registry::ModelFormat::Gguf => entry_mmproj(self).is_some(),
+            registry::ModelFormat::Mlx => has_vision_config(&self.path),
+        }
+    }
+}
+
+/// Whether the config.json in `dir` has a `vision_config` object, as the
+/// MLX conversions of vision models (Qwen2.5-VL, gemma-3-4b, SmolVLM) do and
+/// text-only ones (gemma-3-1b, Qwen2.5) don't.
+fn has_vision_config(dir: &std::path::Path) -> bool {
+    std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| config.get("vision_config").is_some_and(serde_json::Value::is_object))
+}
+
 /// Collect registry keys into a stable, sorted list.
 ///
 /// `Registry::models` is a `HashMap`, so iteration order varies per process.
@@ -1336,6 +1358,62 @@ mod tests {
         let mut reg = Registry::load(path).unwrap();
         reg.add(key.to_string(), entry);
         reg.save(path).unwrap();
+    }
+
+    #[test]
+    fn takes_images_from_a_projector_or_a_vision_config() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // GGUF: a projector beside the weights, or none.
+        let gguf_dir = dir.path().join("gguf");
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+        let mut gguf = ModelEntry {
+            path: gguf_dir.join("model-q8_0.gguf"),
+            format: ModelFormat::Gguf,
+            ..mlx_like_entry()
+        };
+        std::fs::write(&gguf.path, b"weights").unwrap();
+        assert!(!gguf.takes_images(), "no projector yet");
+        std::fs::write(gguf_dir.join("mmproj-model-f16.gguf"), b"projector").unwrap();
+        assert!(gguf.takes_images(), "a projector beside it");
+        gguf.mmproj_path = Some(gguf_dir.join("gone.gguf"));
+        assert!(gguf.takes_images(), "a stale recorded path falls back to the scan");
+
+        // MLX: config.json decides.
+        let mlx = |name: &str, config: &str| {
+            let model_dir = dir.path().join(name);
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("config.json"), config).unwrap();
+            ModelEntry { path: model_dir, ..mlx_like_entry() }
+        };
+        let smolvlm = mlx("smolvlm", r#"{"model_type": "idefics3", "vision_config": {"image_size": 512}}"#);
+        assert!(smolvlm.takes_images());
+        let gemma = mlx("gemma", r#"{"model_type": "gemma3_text", "eos_token_id": 1}"#);
+        assert!(!gemma.takes_images());
+        let odd = mlx("odd", r#"{"vision_config": null}"#);
+        assert!(!odd.takes_images(), "only an object counts");
+        let missing = ModelEntry { path: dir.path().join("nowhere"), ..mlx_like_entry() };
+        assert!(!missing.takes_images(), "no config.json");
+    }
+
+    fn mlx_like_entry() -> ModelEntry {
+        ModelEntry {
+            repo: "org/model".to_string(),
+            filename: String::new(),
+            path: std::path::PathBuf::from("/tmp/nonexistent"),
+            size_bytes: 0,
+            downloaded_at: 0,
+            digest: String::new(),
+            model_name: String::new(),
+            description: String::new(),
+            architecture: String::new(),
+            context_length: 0,
+            metadata_read: true,
+            format: ModelFormat::Mlx,
+            base_model: String::new(),
+            source: ModelSource::HfSourceDownloaded,
+            mmproj_path: None,
+        }
     }
 
     #[test]

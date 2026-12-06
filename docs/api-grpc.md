@@ -51,7 +51,7 @@ enum EvictionPriority {
 
 `PRIORITY_HIGH` models are evicted last; `PRIORITY_LOW` models are evicted before any normal-priority model regardless of recency. Combine with `idle_reload_secs` to keep a model warm: if it gets evicted under pressure, the manager will reload it once memory frees up.
 
-**List** -- returns local models with their `format`, `base_model`, and `display_name`, plus a per-host `prefer_format` hint at the response level (`"mlx"` on Apple Silicon builds with the `mlx` feature, `"gguf"` elsewhere). Clients should prefer `display_name` over `name` for picker UIs and use `base_model` to group format variants of the same logical model. `quantization` and `last_used` are always empty.
+**List** -- returns local models with their `format`, `base_model`, `display_name`, and `vision` (true when the model takes images: a GGUF with a projector beside it, or an MLX model whose `config.json` has a `vision_config`; always false on a build without the `vision` feature), plus a per-host `prefer_format` hint at the response level (`"mlx"` on Apple Silicon builds with the `mlx` feature, `"gguf"` elsewhere). Clients should prefer `display_name` over `name` for picker UIs and use `base_model` to group format variants of the same logical model. `quantization` and `last_used` are always empty.
 
 **Pull** -- download a model. `PullRequest.quantization` is honored when set; empty triggers the q4_k_m-first priority picker. The server handler always uses `FormatPreference::Auto` (MLX first on Apple Silicon builds with the `mlx` feature, GGUF fallback). The stream sends one frame when the pull starts and one with `done: true` when it finishes, with no byte progress in between.
 

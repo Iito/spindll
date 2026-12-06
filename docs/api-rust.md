@@ -144,6 +144,15 @@ let path = store.pull("Qwen/Qwen2.5-3B-Instruct-GGUF", Some("q5_k_m"), FormatPre
 // FormatPreference::Mlx errors if no MLX equivalent is found
 ```
 
+`ModelEntry::takes_images()` says whether a model takes images: a GGUF with a projector beside it (the file `resolve_mmproj_path` finds), or an MLX model whose `config.json` has a `vision_config`. It reads the model's files, not the build's features: the server's model lists report it as `vision` only on builds with the `vision` feature.
+
+```rust
+use spindll::model_store::registry::Registry;
+
+let reg = Registry::load(&store.registry_path())?;
+let vision: Vec<&String> = reg.models.iter().filter(|(_, e)| e.takes_images()).map(|(k, _)| k).collect();
+```
+
 ## Starting servers
 
 ```rust
