@@ -121,7 +121,7 @@ enum Commands {
         #[arg(long, conflicts_with = "kv_cache")]
         no_kv_cache: bool,
 
-        /// In-memory KV cache budget. llama.cpp requires exact prompt matches; MLX reuses prefixes internally.
+        /// In-memory KV cache budget. GGUF models keep saved prompts and set-aside conversations in it, found by their longest shared prefix; MLX models give their own prefix cache the same budget.
         #[arg(long, conflicts_with = "no_kv_ram_cache")]
         kv_ram_cache: Option<String>,
 
