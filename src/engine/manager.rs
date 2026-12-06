@@ -2039,6 +2039,29 @@ mod prefix_reuse_tests {
 
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_hybrid_model_answers_a_prefilled_prompt_after_another_conversation() {
+        // An exact-match state is the whole prompt, and reading its last
+        // token again means cutting one token back, which a recurrent state
+        // can't do.
+        let prompt = "You answer geography questions with the name of one city, then stop.\n\
+            Q: What is the capital of France?\nA:";
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.enable_kv_ram_cache(1 << 30);
+        mgr.load_model_with_digest("h", &hybrid_gguf(), None, "sha256:test".into()).unwrap();
+        let prefill = GenerateParams { prefill_only: true, ..params() };
+        mgr.generate("h", prompt, &prefill, None, |_| true).unwrap();
+        mgr.generate("h", "Write one word about the sea.", &params(), None, |_| true).unwrap();
+        let mut text = String::new();
+        let back = mgr.generate("h", prompt, &params(), None, |piece| {
+            text.push_str(piece);
+            true
+        });
+        assert!(back.is_ok(), "{:#}", back.err().unwrap());
+        assert!(text.contains("Paris"), "said {text:?}");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
     fn with_prefix_reuse_off_every_prompt_is_read_in_full() {
         let mut mgr = manager();
         mgr.set_prefix_reuse(false);
