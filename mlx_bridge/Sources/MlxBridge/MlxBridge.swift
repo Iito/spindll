@@ -20,6 +20,13 @@ private final class Box<T>: @unchecked Sendable {
     var value: T?
 }
 
+/// Write a generate call's prompt token count to the caller's out-parameter,
+/// when there is one and the count was reached.
+private func reportPromptTokens(_ count: Box<Int>, to out: UnsafeMutablePointer<UInt32>?) {
+    guard let out, let value = count.value else { return }
+    out.pointee = UInt32(clamping: value)
+}
+
 // ---------------------------------------------------------------------------
 // PromptCache — in-memory LRU cache of KV state keyed by token sequence.
 //
@@ -737,17 +744,19 @@ public func mlxModelFree(_ handle: UnsafeMutableRawPointer?) {
 /// Blocking generation: drives a sync `TokenIterator` inside
 /// `ModelContainer.perform(nonSendable:)` and calls `callback` per
 /// detokenizer chunk. Returns the number of tokens generated on
-/// success, -1 on error.
+/// success, -1 on error. `promptTokens`, when not NULL, receives the
+/// prompt's token count.
 @_cdecl("mlx_generate")
 public func mlxGenerate(
-    _ handle:      UnsafeMutableRawPointer?,
-    _ prompt:      UnsafePointer<CChar>?,
-    _ maxTokens:   UInt32,
-    _ temperature: Float,
-    _ topP:        Float,
-    _ seed:        UInt32,
-    _ callback:    @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
-    _ callbackCtx: UnsafeMutableRawPointer?
+    _ handle:       UnsafeMutableRawPointer?,
+    _ prompt:       UnsafePointer<CChar>?,
+    _ maxTokens:    UInt32,
+    _ temperature:  Float,
+    _ topP:         Float,
+    _ seed:         UInt32,
+    _ callback:     @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
+    _ callbackCtx:  UnsafeMutableRawPointer?,
+    _ promptTokens: UnsafeMutablePointer<UInt32>?
 ) -> Int32 {
     guard let handle, let prompt else { return -1 }
     let state = Unmanaged<ModelState>.fromOpaque(handle).takeUnretainedValue()
@@ -755,6 +764,7 @@ public func mlxGenerate(
 
     let sema = DispatchSemaphore(value: 0)
     let box = Box<Int32>()
+    let promptCount = Box<Int>()
 
     Task {
         do {
@@ -775,6 +785,7 @@ public func mlxGenerate(
             var generated: Int32 = 0
             try await state.container.perform(nonSendable: promptStr) { context, prompt in
                 let tokenIds = context.tokenizer.encode(text: prompt, addSpecialTokens: false)
+                promptCount.value = tokenIds.count
                 let lmInput = LMInput(
                     tokens: promptTokenArray(tokenIds.map { Int32($0) }, vlm: state.isVLM))
                 var iterator = try TokenIterator(
@@ -829,6 +840,7 @@ public func mlxGenerate(
     }
     sema.wait()
 
+    reportPromptTokens(promptCount, to: promptTokens)
     return box.value ?? -1
 }
 
@@ -1000,17 +1012,20 @@ private func compactFinishedCache(_ cache: [any KVCache], bits: Int) throws -> [
 /// objects. The tokeniser's Jinja chat template is applied to obtain token
 /// IDs which are fed directly to `TokenIterator` — no decode → encode
 /// round-trip. Returns the number of tokens generated on success, -1 on error.
+/// `promptTokens`, when not NULL, receives the rendered prompt's token count,
+/// whatever part of it the prompt cache supplied.
 @_cdecl("mlx_chat_generate")
 public func mlxChatGenerate(
-    _ handle:      UnsafeMutableRawPointer?,
+    _ handle:       UnsafeMutableRawPointer?,
     _ messagesJson: UnsafePointer<CChar>?,
-    _ toolsJson:   UnsafePointer<CChar>?,
-    _ maxTokens:   UInt32,
-    _ temperature: Float,
-    _ topP:        Float,
-    _ seed:        UInt32,
-    _ callback:    @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
-    _ callbackCtx: UnsafeMutableRawPointer?
+    _ toolsJson:    UnsafePointer<CChar>?,
+    _ maxTokens:    UInt32,
+    _ temperature:  Float,
+    _ topP:         Float,
+    _ seed:         UInt32,
+    _ callback:     @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
+    _ callbackCtx:  UnsafeMutableRawPointer?,
+    _ promptTokens: UnsafeMutablePointer<UInt32>?
 ) -> Int32 {
     guard let handle, let messagesJson else { return -1 }
     let state = Unmanaged<ModelState>.fromOpaque(handle).takeUnretainedValue()
@@ -1025,6 +1040,7 @@ public func mlxChatGenerate(
 
     let sema = DispatchSemaphore(value: 0)
     let box = Box<Int32>()
+    let promptCount = Box<Int>()
 
     Task {
         do {
@@ -1041,6 +1057,7 @@ public func mlxChatGenerate(
                     tokenizer: context.tokenizer, messages: msgs, tools: tools,
                     contentParts: state.contentParts)
                 let tokenIds = rawIds.map { Int32($0) }
+                promptCount.value = tokenIds.count
 
                 // --- Prompt KV cache (prefix reuse) ---
                 // Look for a cached state sharing a token prefix with this
@@ -1216,6 +1233,7 @@ public func mlxChatGenerate(
     }
     sema.wait()
 
+    reportPromptTokens(promptCount, to: promptTokens)
     return box.value ?? -1
 }
 
@@ -1300,17 +1318,20 @@ private func resizeImageIfNeeded(url: URL, maxPixels: Int = kDefaultMaxPixels) -
 /// or NULL for text-only requests. The image is attached to the last user message.
 ///
 /// Returns the number of tokens generated on success, -1 on error.
+/// `promptTokens`, when not NULL, receives the prepared input's token count,
+/// the image's tokens included.
 @_cdecl("mlx_chat_generate_vision")
 public func mlxChatGenerateVision(
-    _ handle:      UnsafeMutableRawPointer?,
+    _ handle:       UnsafeMutableRawPointer?,
     _ messagesJson: UnsafePointer<CChar>?,
-    _ imagePath:   UnsafePointer<CChar>?,
-    _ maxTokens:   UInt32,
-    _ temperature: Float,
-    _ topP:        Float,
-    _ seed:        UInt32,
-    _ callback:    @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
-    _ callbackCtx: UnsafeMutableRawPointer?
+    _ imagePath:    UnsafePointer<CChar>?,
+    _ maxTokens:    UInt32,
+    _ temperature:  Float,
+    _ topP:         Float,
+    _ seed:         UInt32,
+    _ callback:     @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
+    _ callbackCtx:  UnsafeMutableRawPointer?,
+    _ promptTokens: UnsafeMutablePointer<UInt32>?
 ) -> Int32 {
     guard let handle, let messagesJson else { return -1 }
     let state = Unmanaged<ModelState>.fromOpaque(handle).takeUnretainedValue()
@@ -1350,6 +1371,7 @@ public func mlxChatGenerateVision(
 
     let sema = DispatchSemaphore(value: 0)
     let box = Box<Int32>()
+    let promptCount = Box<Int>()
 
     Task {
         do {
@@ -1401,6 +1423,7 @@ public func mlxChatGenerateVision(
                     fputs("[mlx-bridge] preparing input with processor: \(type(of: context.processor))\n", stderr)
                     let lmInput = try await context.processor.prepare(input: input)
                     try mlxError.check()
+                    promptCount.value = lmInput.text.tokens.size
                     if let img = lmInput.image {
                         let shape = img.pixels.shape
                         let mean = img.pixels.mean().item(Float.self)
@@ -1451,6 +1474,7 @@ public func mlxChatGenerateVision(
         sema.signal()
     }
     sema.wait()
+    reportPromptTokens(promptCount, to: promptTokens)
 
     // Clean up resized temp file if we created one.
     if let tmp = resizedTempURL {

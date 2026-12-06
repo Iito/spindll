@@ -31,16 +31,18 @@ unsafe extern "C" {
     // excluded, or -1 on error. Report that count as completion_tokens, never
     // the number of callback chunks: a token that does not complete a codepoint
     // yields no chunk, so counting chunks under-reports the budget spent and
-    // `oai_finish_reason` reads a real cap hit as "stop" (#81).
+    // `oai_finish_reason` reads a real cap hit as "stop" (#81). Each writes the
+    // prompt's token count to `prompt_tokens` once it has one.
     fn mlx_generate(
-        handle:       *mut MlxModelHandle,
-        prompt:       *const c_char,
-        max_tokens:   u32,
-        temperature:  f32,
-        top_p:        f32,
-        seed:         u32,
-        callback:     unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
-        callback_ctx: *mut c_void,
+        handle:        *mut MlxModelHandle,
+        prompt:        *const c_char,
+        max_tokens:    u32,
+        temperature:   f32,
+        top_p:         f32,
+        seed:          u32,
+        callback:      unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
+        callback_ctx:  *mut c_void,
+        prompt_tokens: *mut u32,
     ) -> i32;
 
     fn mlx_chat_generate(
@@ -53,6 +55,7 @@ unsafe extern "C" {
         seed:          u32,
         callback:      unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
         callback_ctx:  *mut c_void,
+        prompt_tokens: *mut u32,
     ) -> i32;
 
     fn mlx_chat_generate_vision(
@@ -65,6 +68,7 @@ unsafe extern "C" {
         seed:          u32,
         callback:      unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
         callback_ctx:  *mut c_void,
+        prompt_tokens: *mut u32,
     ) -> i32;
 
     fn mlx_model_is_vlm(handle: *mut MlxModelHandle) -> i32;
@@ -326,6 +330,7 @@ impl MlxSwiftEngine {
             let h = handle_addr as *mut MlxModelHandle;
             let s = sender_addr as *mut TokenSender;
             let tools_ptr = c_tools.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            let mut prompt_tokens = 0u32;
             let result = unsafe {
                 mlx_chat_generate(
                     h,
@@ -337,10 +342,11 @@ impl MlxSwiftEngine {
                     seed,
                     token_callback,
                     s as *mut c_void,
+                    &mut prompt_tokens,
                 )
             };
             drop(unsafe { Box::from_raw(s) });
-            result
+            (result, prompt_tokens)
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
@@ -350,7 +356,7 @@ impl MlxSwiftEngine {
         }
         drop(rx);
 
-        let raw_result = join
+        let (raw_result, prompt_tokens) = join
             .join()
             .map_err(|_| anyhow::anyhow!("MLX chat generation thread panicked"))?;
 
@@ -363,7 +369,7 @@ impl MlxSwiftEngine {
         }
 
         Ok(GenerateResult {
-            prompt_tokens: 0,
+            prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit: false,
         })
@@ -421,6 +427,7 @@ impl MlxSwiftEngine {
             let h = handle_addr as *mut MlxModelHandle;
             let s = sender_addr as *mut TokenSender;
 
+            let mut prompt_tokens = 0u32;
             let result = unsafe {
                 mlx_generate(
                     h,
@@ -431,11 +438,12 @@ impl MlxSwiftEngine {
                     seed,
                     token_callback,
                     s as *mut c_void,
+                    &mut prompt_tokens,
                 )
             };
             // Drop the sender so the channel closes and the rx loop below ends.
             drop(unsafe { Box::from_raw(s) });
-            result
+            (result, prompt_tokens)
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
@@ -452,7 +460,7 @@ impl MlxSwiftEngine {
         }
         drop(rx);
 
-        let raw_result = join
+        let (raw_result, prompt_tokens) = join
             .join()
             .map_err(|_| anyhow::anyhow!("MLX generation thread panicked"))?;
 
@@ -461,7 +469,7 @@ impl MlxSwiftEngine {
         }
 
         Ok(GenerateResult {
-            prompt_tokens:     0,
+            prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit:         false,
         })
@@ -494,8 +502,6 @@ impl MlxSwiftEngine {
         let json_str = serde_json::to_string(&json)
             .map_err(|e| anyhow::anyhow!("failed to encode chat messages: {e}"))?;
         let c_json = CString::new(json_str)?;
-        // Estimate before c_json moves; real count needs FFI out-param.
-        let prompt_tokens_estimate = (c_json.as_bytes().len() / 4) as u32;
 
         // MLX VLM FFI takes one image path. Reject >1 (llamacpp handles multi).
         let image_count: usize = messages.iter()
@@ -573,6 +579,7 @@ impl MlxSwiftEngine {
             let img_ptr = c_image_path.as_ref()
                 .map(|p| p.as_ptr())
                 .unwrap_or(std::ptr::null());
+            let mut prompt_tokens = 0u32;
             let result = unsafe {
                 mlx_chat_generate_vision(
                     h,
@@ -584,10 +591,11 @@ impl MlxSwiftEngine {
                     seed,
                     token_callback,
                     s as *mut c_void,
+                    &mut prompt_tokens,
                 )
             };
             drop(unsafe { Box::from_raw(s) });
-            result
+            (result, prompt_tokens)
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
@@ -597,7 +605,7 @@ impl MlxSwiftEngine {
         }
         drop(rx);
 
-        let raw_result = join
+        let (raw_result, prompt_tokens) = join
             .join()
             .map_err(|_| anyhow::anyhow!("MLX vision generation thread panicked"))?;
 
@@ -612,7 +620,7 @@ impl MlxSwiftEngine {
         }
 
         Ok(GenerateResult {
-            prompt_tokens: prompt_tokens_estimate,
+            prompt_tokens,
             completion_tokens: raw_result as u32,
             cache_hit: false,
         })
@@ -810,6 +818,45 @@ mod tests {
         let freed = used();
         assert!(loaded - before >= weights * 9 / 10, "{} MiB on the GPU for {} MiB of weights", (loaded - before) >> 20, weights >> 20);
         assert!(freed <= before + (16 << 20), "{} MiB still on the GPU after the model was freed", (freed - before) >> 20);
+    }
+
+    /// The MLX model for the ignored tests below: any small chat model, such
+    /// as mlx-community/Qwen2.5-0.5B-Instruct-4bit, named by SPINDLL_MLX_MODEL.
+    fn test_model() -> MlxSwiftEngine {
+        let path = std::env::var("SPINDLL_MLX_MODEL")
+            .expect("set SPINDLL_MLX_MODEL to an MLX model directory");
+        // MLX looks for its kernels next to the running binary, which for a
+        // test is target/<profile>/deps; ModelManager::new would put them there.
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let sidecar = exe.with_file_name("mlx.metallib");
+        if !sidecar.exists() {
+            std::fs::write(&sidecar, metallib()).expect("writing mlx.metallib");
+        }
+        MlxSwiftEngine::load(Path::new(&path)).expect("the model loads")
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
+    fn generate_calls_report_the_prompts_token_count() {
+        let engine = test_model();
+        let params = GenerateParams { max_tokens: 4, temperature: 0.0, ..Default::default() };
+        let ask = |text: &str| {
+            let messages = [("user".to_string(), text.to_string())];
+            engine
+                .generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |_| true)
+                .expect("chat generates")
+        };
+        let short = ask("Hi.");
+        let long = ask("Hi. Name the capital of France, then the capital of Italy.");
+        assert!(short.prompt_tokens > 0, "a chat reported no prompt tokens");
+        assert!(
+            long.prompt_tokens > short.prompt_tokens,
+            "a longer question counted {} tokens, the short one {}",
+            long.prompt_tokens,
+            short.prompt_tokens,
+        );
+        let raw = engine.generate("The capital of France is", &params, |_| true).expect("generates");
+        assert!(raw.prompt_tokens >= 4, "a raw prompt counted {} tokens", raw.prompt_tokens);
     }
 
     #[test]

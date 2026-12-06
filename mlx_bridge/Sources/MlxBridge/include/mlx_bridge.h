@@ -22,6 +22,7 @@ typedef int (*MlxTokenCallback)(const char* token, void* user_data);
 // Run synchronous (blocking) generation, calling `callback` for each token chunk.
 // Params are passed individually to avoid C struct ABI issues across @_cdecl.
 // Returns the number of completion tokens generated, or -1 on error.
+// `prompt_tokens`, when not NULL, receives the prompt's token count.
 int32_t mlx_generate(
     MlxModelHandle*  handle,
     const char*      prompt,
@@ -30,7 +31,26 @@ int32_t mlx_generate(
     float            top_p,
     uint32_t         seed,
     MlxTokenCallback callback,
-    void*            user_data
+    void*            user_data,
+    uint32_t*        prompt_tokens
+);
+
+// Render `messages_json` (as for mlx_apply_chat_template, with `tools_json`
+// or NULL) through the model's chat template and generate from the token ids,
+// reusing a cached prefix when the prompt cache holds one.
+// Returns the number of completion tokens generated, or -1 on error.
+// `prompt_tokens`, when not NULL, receives the rendered prompt's token count.
+int32_t mlx_chat_generate(
+    MlxModelHandle*  handle,
+    const char*      messages_json,
+    const char*      tools_json,
+    uint32_t         max_tokens,
+    float            temperature,
+    float            top_p,
+    uint32_t         seed,
+    MlxTokenCallback callback,
+    void*            user_data,
+    uint32_t*        prompt_tokens
 );
 
 // Render a chat template using the model's tokenizer.
@@ -52,6 +72,8 @@ const char* mlx_apply_chat_template(
 // `image_path` is a NUL-terminated file path to an image (JPEG/PNG/etc),
 // or NULL for text-only requests with a VLM model.
 // Returns the number of completion tokens generated, or -1 on error.
+// `prompt_tokens`, when not NULL, receives the prepared input's token count,
+// the image's tokens included.
 int32_t mlx_chat_generate_vision(
     MlxModelHandle*  handle,
     const char*      messages_json,
@@ -61,7 +83,8 @@ int32_t mlx_chat_generate_vision(
     float            top_p,
     uint32_t         seed,
     MlxTokenCallback callback,
-    void*            user_data
+    void*            user_data,
+    uint32_t*        prompt_tokens
 );
 
 // Returns 1 if the model was loaded as a VLM (supports vision), 0 otherwise.
