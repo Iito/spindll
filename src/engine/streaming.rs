@@ -334,7 +334,9 @@ pub fn generate_streaming_live(
     let mut keep = reuse_len(held, &tokens, can_trim);
     // A sliding-window cache that isn't full-size (swa_full off) drops the
     // start of a sequence as it goes; then nothing held is a usable prefix.
-    if keep > 0 && ctx.kv_cache_seq_pos_min(0) > 0 {
+    // A recurrent state sits at the sequence's last position, so this test
+    // only means something for a model that can cut its cache.
+    if can_trim && keep > 0 && ctx.kv_cache_seq_pos_min(0) > 0 {
         keep = 0;
     }
     let exact = exact.filter(|caches| caches.cacheable());
