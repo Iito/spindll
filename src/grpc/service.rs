@@ -576,6 +576,10 @@ impl Spindll for SpindllService {
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
+        // The backends ask the driver, and CUDA's answer can block a moment.
+        let gpu = tokio::task::spawn_blocking(crate::backend::llamacpp::gpu_memory)
+            .await
+            .unwrap_or_default();
 
         let models = self.manager.loaded_models().iter()
             .map(|(name, size, layers, digest, n_ctx, _)| LoadedModel {
@@ -607,9 +611,9 @@ impl Spindll for SpindllService {
                 total_ram: mem.total_ram,
                 used_ram: mem.total_ram.saturating_sub(mem.available_ram),
                 available_ram: mem.available_ram,
-                total_vram: 0,
-                used_vram: 0,
-                available_vram: 0,
+                total_vram: gpu.total,
+                used_vram: gpu.total.saturating_sub(gpu.free),
+                available_vram: gpu.free,
             }),
             devices,
             metrics: {

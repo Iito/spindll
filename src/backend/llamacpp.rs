@@ -89,6 +89,36 @@ fn kv_bytes_per_token_pure(
     n_layer * n_head_kv * (key + value) * FP16
 }
 
+/// GPU memory llama.cpp can use, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuMemory {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// The memory of the GPUs llama.cpp sees, as its backends report it: CUDA
+/// from the driver, Vulkan from the memory budget, and on Apple Silicon the
+/// Metal working set (`recommendedMaxWorkingSetSize`, less what the process
+/// has allocated on the GPU, MLX included). All zero on a machine without one.
+pub fn gpu_memory() -> GpuMemory {
+    sum_gpu_memory(&llama_cpp_2::list_llama_ggml_backend_devices())
+}
+
+/// The discrete GPUs' memory, or the integrated GPUs' when there is no
+/// discrete one. Next to a discrete GPU, an integrated one shares system RAM
+/// that models don't run in: the Vulkan builds hide it from llama.cpp.
+fn sum_gpu_memory(devices: &[llama_cpp_2::LlamaBackendDevice]) -> GpuMemory {
+    use llama_cpp_2::LlamaBackendDeviceType::{Gpu, IntegratedGpu};
+    let kind = if devices.iter().any(|d| d.device_type == Gpu) { Gpu } else { IntegratedGpu };
+    devices
+        .iter()
+        .filter(|d| d.device_type == kind)
+        .fold(GpuMemory::default(), |sum, d| GpuMemory {
+            total: sum.total + d.memory_total as u64,
+            free: sum.free + d.memory_free as u64,
+        })
+}
+
 /// Pure n_ctx sizing logic, separated from model loading for testability.
 ///
 /// `kv_bpt` is pre-computed from the model (KV cache bytes per token).
@@ -560,6 +590,35 @@ impl BackendModel for LlamaCppModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(device_type: llama_cpp_2::LlamaBackendDeviceType, total: usize, free: usize) -> llama_cpp_2::LlamaBackendDevice {
+        llama_cpp_2::LlamaBackendDevice {
+            index: 0,
+            name: String::new(),
+            description: String::new(),
+            backend: String::new(),
+            memory_total: total,
+            memory_free: free,
+            device_type,
+        }
+    }
+
+    #[test]
+    fn gpu_memory_counts_discrete_gpus_or_else_integrated_ones() {
+        use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
+        const GB: usize = 1 << 30;
+        // An RTX 3080 with an Intel iGPU and the CPU: the 3080 alone.
+        let pc = [device(Cpu, 64 * GB, 40 * GB), device(Gpu, 10 * GB, 4 * GB), device(IntegratedGpu, 32 * GB, 30 * GB)];
+        assert_eq!(sum_gpu_memory(&pc), GpuMemory { total: 10 << 30, free: 4 << 30 });
+        // Two discrete GPUs add up.
+        let two = [device(Gpu, 24 * GB, 20 * GB), device(Gpu, 24 * GB, 10 * GB)];
+        assert_eq!(sum_gpu_memory(&two), GpuMemory { total: 48 << 30, free: 30 << 30 });
+        // A laptop with only an integrated GPU: that one.
+        let laptop = [device(Cpu, 16 * GB, 8 * GB), device(IntegratedGpu, 8 * GB, 6 * GB)];
+        assert_eq!(sum_gpu_memory(&laptop), GpuMemory { total: 8 << 30, free: 6 << 30 });
+        // The CPU alone: nothing.
+        assert_eq!(sum_gpu_memory(&[device(Cpu, 16 * GB, 8 * GB)]), GpuMemory::default());
+    }
 
     // A representative KV-per-token value (Llama-3-8B: 32 layers, 8 kv_heads, 128 head_dim, fp16).
     const KV_BPT: u64 = 2 * 32 * 8 * 128 * 2; // 131_072 bytes

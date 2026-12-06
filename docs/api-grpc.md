@@ -57,7 +57,7 @@ enum EvictionPriority {
 
 **Delete** -- not implemented: returns `UNIMPLEMENTED`. Use HTTP `DELETE /models/{id}` or `spindll rm` instead.
 
-**Status** -- returns loaded models, RAM figures (the VRAM fields of `MemoryInfo` are always 0), the device list (taken from the build's features, not detected), and engine metrics (cache hit rate, tokens/second, request counts).
+**Status** -- returns loaded models, RAM and VRAM figures, the device list (taken from the build's features, not detected), and engine metrics (cache hit rate, tokens/second, request counts). The VRAM fields of `MemoryInfo` come from llama.cpp's backends: the discrete GPUs it sees, or the integrated ones when there is no discrete GPU, summed. CUDA and Vulkan report what the driver says; on Apple Silicon `total_vram` is Metal's recommended working set and `used_vram` what the process has allocated on the GPU, MLX models included. All three are 0 on a machine without a GPU.
 
 ## Tool calling
 

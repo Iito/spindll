@@ -1181,6 +1181,14 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                     mem.available_ram as f64 / 1_073_741_824.0,
                     mem.total_ram as f64 / 1_073_741_824.0,
                 );
+                if mem.total_vram > 0 {
+                    println!(
+                        "vram:   {:.1} GB used / {:.1} GB available / {:.1} GB total",
+                        mem.used_vram as f64 / 1_073_741_824.0,
+                        mem.available_vram as f64 / 1_073_741_824.0,
+                        mem.total_vram as f64 / 1_073_741_824.0,
+                    );
+                }
             }
 
             if let Some(m) = &resp.metrics {
