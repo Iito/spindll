@@ -19,6 +19,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::engine::streaming::{
     ExactCaches, GenerateParams, GenerateResult, Held, generate_streaming, generate_streaming_live, owner_of,
+    save_conversation,
 };
 use crate::engine::apply_chat_template_with_fallback;
 use crate::engine::tools::{ToolChoice, ToolSpec};
@@ -335,9 +336,9 @@ impl LlamaCppModel {
 
     /// Run a request in the live context, reusing the longest prefix it
     /// shares with the request before, or a state `exact` saved
-    /// (`generate_streaming_live`). `None`, having done nothing, when prefix
-    /// reuse is off or another request is using the context: the caller then
-    /// runs it in a fresh one.
+    /// (`generate_streaming_live`). A request that finds the context busy
+    /// runs beside it (`generate_beside`). `None`, having done nothing, when
+    /// prefix reuse is off: the caller then runs it in a fresh context.
     pub(crate) fn try_generate_live(
         &self,
         prompt: &str,
@@ -352,7 +353,9 @@ impl LlamaCppModel {
         let owner = owner_of(encryption_key);
         let mut slot = match self.live.try_lock() {
             Ok(slot) => slot,
-            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::WouldBlock) => {
+                return Some(self.generate_beside(prompt, params, owner, exact, on_token));
+            }
             Err(TryLockError::Poisoned(poisoned)) => {
                 // A request panicked mid-way, so the KV cache is unknown.
                 self.live.clear_poison();
@@ -387,6 +390,33 @@ impl LlamaCppModel {
             exact,
             on_token,
         ))
+    }
+
+    /// Run a request that found the live context busy in a context of its
+    /// own, as `generate_streaming_live` runs one in the live context: it
+    /// starts from the saved state in the RAM tier it shares the most with,
+    /// if any. The conversation is then saved there, since this context goes
+    /// when the request ends, so overlapping chats keep their prefixes too.
+    fn generate_beside(
+        &self,
+        prompt: &str,
+        params: &GenerateParams,
+        owner: Option<[u8; 32]>,
+        exact: Option<&ExactCaches>,
+        on_token: &mut dyn FnMut(&str) -> bool,
+    ) -> anyhow::Result<GenerateResult> {
+        let mut ctx = self.new_context()?;
+        let mut held = Held::default();
+        let result =
+            generate_streaming_live(&self.model, &mut ctx, &mut held, self.can_trim, prompt, params, exact, on_token);
+        // A Prefill request has saved its prompt already.
+        if result.is_ok()
+            && !params.prefill_only
+            && let Some(caches) = exact
+        {
+            save_conversation(&ctx, caches, owner.as_ref(), &held, self.can_trim);
+        }
+        result
     }
 
     /// Free the idle live context before this model makes another full-size

@@ -830,9 +830,10 @@ impl ModelManager {
         loaded.model.generate(prompt, params, on_token)
     }
 
-    /// A GGUF request: in the model's live context when it's free (prefix
-    /// reuse, then the exact-match KV caches), else in a fresh context, using
-    /// the exact-match caches when either tier is on.
+    /// A GGUF request: with prefix reuse on, in the model's live context, or
+    /// beside it when it's busy, starting from the longest prefix the context
+    /// or the KV caches hold; with it off, in a fresh context, using the
+    /// exact-match caches when either tier is on.
     #[allow(clippy::too_many_arguments)]
     fn generate_gguf(
         &self,
@@ -2115,6 +2116,50 @@ mod prefix_reuse_tests {
         cold.set_prefix_reuse(false);
         let (_, fresh) = say(&cold, &chat_a(Some(&reply)), None);
         assert_eq!(warm, fresh, "a restored conversation answered differently");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_busy_request_starts_from_a_saved_chat_and_saves_its_own() {
+        let mgr = manager_with_ram_tier().into_arc();
+        let (first, reply) = say(&mgr, &chat_a(None), None);
+
+        // Chat B takes the live context from chat A, which goes to the RAM
+        // tier, and holds it while chat A's second turn runs beside it.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let mgr = Arc::clone(&mgr);
+            std::thread::spawn(move || {
+                let mut first = true;
+                mgr.generate_chat("m", &chat_b(), &[], &ToolChoice::Auto, &params(), None, |_| {
+                    if std::mem::take(&mut first) {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    true
+                })
+                .unwrap()
+            })
+        };
+        started_rx.recv().unwrap();
+        let (beside, second_reply) = say(&mgr, &chat_a(Some(&reply)), None);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(beside.cached_tokens >= first.prompt_tokens, "kept only {}", beside.cached_tokens);
+
+        // The live context holds chat B; chat A's third turn finds its second
+        // in the RAM tier.
+        let mut third = chat_a(Some(&reply));
+        third.push(turn("assistant", &second_reply));
+        third.push(turn("user", "And the capital of Italy?"));
+        let (last, _) = say(&mgr, &third, None);
+        assert!(
+            last.cached_tokens >= beside.prompt_tokens,
+            "the busy request's conversation wasn't saved: kept {} of {}",
+            last.cached_tokens,
+            last.prompt_tokens
+        );
     }
 
     #[test]
