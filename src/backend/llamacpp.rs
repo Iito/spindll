@@ -391,6 +391,21 @@ impl LlamaCppModel {
         ))
     }
 
+    /// Free the idle live context before this model makes another full-size
+    /// one (embeddings, images), so it never holds two at once: the memory
+    /// budget counts one per model. A live context in use is left alone.
+    fn release_idle_live(&self) {
+        if let Ok(mut slot) = self.live.try_lock() {
+            *slot = None;
+        }
+    }
+
+    /// How many tokens the live context holds, if there is one.
+    #[cfg(test)]
+    pub(crate) fn live_len(&self) -> Option<usize> {
+        self.live.lock().unwrap().as_ref().map(|live| live.held.len())
+    }
+
     fn new_live_context(&self, owner: Option<[u8; 32]>) -> anyhow::Result<LiveContext> {
         let ctx = self.new_context()?;
         // SAFETY: see `LiveContext::ctx`.
@@ -522,6 +537,7 @@ impl BackendModel for LlamaCppModel {
         let n_tokens = tokens.len().min(self.n_ctx as usize);
         let n_batch: u32 = (n_tokens as u32).min(self.n_ctx);
 
+        self.release_idle_live();
         let ctx_params = LlamaContextParams::default()
             .with_embeddings(true)
             .with_n_ctx(NonZeroU32::new(self.n_ctx))
@@ -641,6 +657,7 @@ impl BackendModel for LlamaCppModel {
         tracing::info!(prompt_tokens, n_chunks = chunks.len(), "multimodal tokenized");
 
         // Create a fresh context for this request.
+        self.release_idle_live();
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(self.n_ctx))
             .with_n_batch(self.n_ctx);

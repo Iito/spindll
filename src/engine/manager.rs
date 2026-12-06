@@ -1983,6 +1983,21 @@ mod prefix_reuse_tests {
 
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn an_embedding_frees_the_idle_live_context() {
+        let mgr = manager();
+        ask(&mgr, "What is the capital of Egypt?", None);
+        let live_len = |mgr: &ModelManager| {
+            let models = mgr.models.read().unwrap();
+            let llama = models["m"].model.as_any().downcast_ref::<LlamaCppModel>().unwrap();
+            llama.live_len()
+        };
+        assert!(live_len(&mgr).is_some());
+        mgr.embed("m", "the sea").unwrap();
+        assert_eq!(live_len(&mgr), None, "the live context outlived the embedding context");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
     fn with_prefix_reuse_off_every_prompt_is_read_in_full() {
         let mut mgr = manager();
         mgr.set_prefix_reuse(false);
