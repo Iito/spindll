@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **The KV cache estimate uses the head size a model names** — spindll sized a model's KV cache with n_embd / n_head as the head size, which is wrong for models that name their own: gemma-3-1b's heads are 256 wide, not 288, and Qwen3-0.6B's are 128, not 64. It overestimated gemma-3's KV cache, so it picked a smaller context than fit and evicted models early, and underestimated Qwen3's, so it could pick a context that didn't fit in memory. GGUF models now use the head sizes their metadata names, as llama.cpp does, and MLX models the `head_dim` in config.json. MLX vision models, whose language settings sit under `text_config`, were counted as needing no KV memory at all; SmolVLM-256M now counts 23,040 bytes per token.
+
 ## [0.10.2] - 2026-12-06
 
 ### Fixed
