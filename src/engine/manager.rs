@@ -2060,6 +2060,195 @@ mod prefix_reuse_tests {
         assert!(text.contains("Paris"), "said {text:?}");
     }
 
+    /// A second chat's system prompt, sharing nothing with [`SYSTEM`] past
+    /// the template's first few tokens.
+    const OTHER_SYSTEM: &str = "Reply in English with the chemical symbol of the element the user \
+        names, then stop. Never add an explanation or a greeting.";
+
+    fn turn(role: &str, text: &str) -> (String, String) {
+        (role.into(), text.into())
+    }
+
+    /// Ask with `messages`, returning the reply's text too.
+    fn say(mgr: &ModelManager, messages: &[(String, String)], key: Option<&[u8; 32]>) -> (GenerateResult, String) {
+        let mut text = String::new();
+        let result = mgr
+            .generate_chat("m", messages, &[], &ToolChoice::Auto, &params(), key, |piece| {
+                text.push_str(piece);
+                true
+            })
+            .unwrap();
+        (result, text)
+    }
+
+    /// Chat A's first turn, and its second, which carries the first's reply.
+    fn chat_a(reply: Option<&str>) -> Vec<(String, String)> {
+        let mut messages = vec![turn("system", SYSTEM), turn("user", "What is the capital of France?")];
+        if let Some(reply) = reply {
+            messages.push(turn("assistant", reply));
+            messages.push(turn("user", "And the capital of Japan?"));
+        }
+        messages
+    }
+
+    fn chat_b() -> Vec<(String, String)> {
+        vec![turn("system", OTHER_SYSTEM), turn("user", "Gold")]
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_chat_another_one_replaced_comes_back_from_the_ram_tier() {
+        let mgr = manager_with_ram_tier();
+        let (first, reply) = say(&mgr, &chat_a(None), None);
+        let (b, _) = say(&mgr, &chat_b(), None);
+        assert_eq!(b.cached_tokens, 0, "chat B shares less than the floor with chat A");
+
+        let (back, warm) = say(&mgr, &chat_a(Some(&reply)), None);
+        assert!(
+            back.cached_tokens >= first.prompt_tokens,
+            "chat A's second turn kept {} tokens; its first turn's prompt alone is {}",
+            back.cached_tokens,
+            first.prompt_tokens
+        );
+
+        let mut cold = manager();
+        cold.set_prefix_reuse(false);
+        let (_, fresh) = say(&cold, &chat_a(Some(&reply)), None);
+        assert_eq!(warm, fresh, "a restored conversation answered differently");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_saved_chat_is_found_only_by_the_caller_who_sent_it() {
+        let mgr = manager_with_ram_tier();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let (first, reply) = say(&mgr, &chat_a(None), Some(&a));
+        say(&mgr, &chat_b(), Some(&a));
+
+        let (other, _) = say(&mgr, &chat_a(Some(&reply)), Some(&b));
+        assert_eq!(other.cached_tokens, 0, "another caller picked up a saved chat");
+        let (own, _) = say(&mgr, &chat_a(Some(&reply)), Some(&a));
+        assert!(own.cached_tokens >= first.prompt_tokens, "kept only {}", own.cached_tokens);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn chats_taking_turns_keep_their_prefixes_when_the_budget_holds_one() {
+        // Each chat's saved state is about 0.6 MiB here, so one fits and two
+        // don't: saving the chat that's leaving evicts the one coming back.
+        let budget = 1u64 << 20;
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.enable_kv_ram_cache(budget);
+        mgr.load_model_with_digest("m", &small_gguf(), None, "sha256:test".into()).unwrap();
+        let (first, reply) = say(&mgr, &chat_a(None), None);
+        say(&mgr, &chat_b(), None);
+        let saved_a = mgr.kv_ram_cache().unwrap().stats().1;
+        let (back, _) = say(&mgr, &chat_a(Some(&reply)), None);
+        let saved_b = mgr.kv_ram_cache().unwrap().stats().1;
+        assert!(
+            saved_a + saved_b > budget,
+            "the budget holds both chats ({saved_a} + {saved_b} bytes), so this tests nothing"
+        );
+        assert!(back.cached_tokens >= first.prompt_tokens, "kept only {}", back.cached_tokens);
+    }
+
+    fn saved_entries(mgr: &ModelManager) -> usize {
+        mgr.kv_ram_cache().unwrap().stats().0
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_growing_chat_saves_nothing_even_when_its_next_prompt_drops_the_reply() {
+        // As a thinking model's does: its next prompt leaves the reasoning
+        // out, so it shares the last prompt but little of the long reply.
+        let mgr = manager_with_ram_tier();
+        let first = vec![turn("user", "Write a long paragraph about the history of Paris.")];
+        let long = GenerateParams { max_tokens: 96, ..params() };
+        let reply = mgr.generate_chat("m", &first, &[], &ToolChoice::Auto, &long, None, |_| true).unwrap();
+        assert!(reply.completion_tokens >= 90, "the reply must outweigh the prompt: {}", reply.completion_tokens);
+        let mut next = first.clone();
+        next.push(turn("assistant", "It is old."));
+        next.push(turn("user", "And Rome?"));
+        let (second, _) = say(&mgr, &next, None);
+        assert!(second.cached_tokens >= reply.prompt_tokens, "kept only {}", second.cached_tokens);
+        assert_eq!(saved_entries(&mgr), 0, "one chat saved a copy of itself");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_chat_cut_to_fit_its_context_is_not_saved() {
+        // A prompt over the context keeps its start and end; the cut moves
+        // every turn, so no later prompt could pick the chat up again.
+        let mut mgr = ModelManager::new(512, None, 0).unwrap();
+        mgr.enable_kv_ram_cache(1 << 30);
+        mgr.load_model_with_digest("m", &small_gguf(), None, "sha256:test".into()).unwrap();
+        let notes: String = (1..=60).map(|i| format!("Note {i}: card {i} lists a city and a river.\n")).collect();
+        let (cut, _) = say(&mgr, &[turn("system", &notes), turn("user", "Name one city.")], None);
+        assert!(cut.prompt_tokens < 512, "kept {} tokens", cut.prompt_tokens);
+        say(&mgr, &chat_b(), None);
+        assert_eq!(saved_entries(&mgr), 0);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_chat_bigger_than_the_budget_is_not_saved() {
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.enable_kv_ram_cache(64 << 10);
+        mgr.load_model_with_digest("m", &small_gguf(), None, "sha256:test".into()).unwrap();
+        let (_, reply) = say(&mgr, &chat_a(None), None);
+        say(&mgr, &chat_b(), None);
+        assert_eq!(saved_entries(&mgr), 0);
+        let (back, _) = say(&mgr, &chat_a(Some(&reply)), None);
+        assert_eq!(back.cached_tokens, 0);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_prefilled_prompt_starts_a_longer_one() {
+        let mut mgr = manager_with_ram_tier();
+        let prefilled = prefill(&mgr, "What is the capital of Chile?");
+        // Drop the live context without saving it: only the Prefill's entry is left.
+        mgr.set_prefix_reuse(false);
+        mgr.set_prefix_reuse(true);
+        let mut longer = messages("What is the capital of Chile?");
+        longer.push(turn("assistant", "Santiago"));
+        longer.push(turn("user", "And of Peru?"));
+        let (next, _) = say(&mgr, &longer, None);
+        assert_eq!(next.cached_tokens, prefilled.prompt_tokens);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn chats_taking_turns_leave_one_saved_copy() {
+        // A saved chat that a request continues goes back to the context, so
+        // saving it again later doesn't leave the older copy behind.
+        let mgr = manager_with_ram_tier();
+        let (_, a1) = say(&mgr, &chat_a(None), None);
+        let (_, b1) = say(&mgr, &chat_b(), None);
+        let (_, a2) = say(&mgr, &chat_a(Some(&a1)), None);
+        let mut b = chat_b();
+        b.push(turn("assistant", &b1));
+        b.push(turn("user", "Silver"));
+        say(&mgr, &b, None);
+        let mut a = chat_a(Some(&a1));
+        a.push(turn("assistant", &a2));
+        a.push(turn("user", "And the capital of Italy?"));
+        let (a3, _) = say(&mgr, &a, None);
+        assert!(a3.cached_tokens * 10 >= a3.prompt_tokens * 8, "kept only {} of {}", a3.cached_tokens, a3.prompt_tokens);
+        assert_eq!(saved_entries(&mgr), 1, "only chat B, which A replaced, should be saved");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn with_prefix_reuse_off_a_replaced_chat_is_read_in_full() {
+        let mut mgr = manager_with_ram_tier();
+        mgr.set_prefix_reuse(false);
+        let (_, reply) = say(&mgr, &chat_a(None), None);
+        say(&mgr, &chat_b(), None);
+        let (back, _) = say(&mgr, &chat_a(Some(&reply)), None);
+        assert_eq!(back.cached_tokens, 0);
+    }
+
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored
     fn with_prefix_reuse_off_every_prompt_is_read_in_full() {
