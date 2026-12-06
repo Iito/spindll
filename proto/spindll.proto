@@ -45,6 +45,7 @@ message GenerateResponse {
   string token = 1;
   bool done = 2;
   UsageStats usage = 3;  // populated on final message
+  string finish_reason = 4;  // "stop" | "length" (final message only)
 }
 
 message ChatRequest {
@@ -71,7 +72,7 @@ message ChatResponse {
   bool done = 2;
   UsageStats usage = 3;  // populated on final message
   repeated ToolCall tool_calls = 4;  // populated on the final message when tools fired
-  string finish_reason = 5;          // "stop" | "tool_calls" (final message only)
+  string finish_reason = 5;          // "stop" | "length" | "tool_calls" (final message only)
 }
 
 message Message {

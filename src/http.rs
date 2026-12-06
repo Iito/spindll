@@ -922,19 +922,6 @@ fn parse_tool_calls(output: &str) -> (Vec<OaiToolCallMessage>, String) {
     (calls, remaining)
 }
 
-/// OpenAI `finish_reason` for a completed generation: `"length"` when the
-/// token budget was exhausted, `"stop"` otherwise. Both backends stop *at* the
-/// cap and report one decoded piece per token, so `>=` is the budget-hit
-/// signal. (The MLX bridge skips empty pieces and can slightly under-count —
-/// a budget hit may then still read as `"stop"`, never the reverse.)
-fn oai_finish_reason(completion_tokens: u32, max_tokens: u32) -> &'static str {
-    if max_tokens > 0 && completion_tokens >= max_tokens {
-        "length"
-    } else {
-        "stop"
-    }
-}
-
 /// OpenAI `usage` object. When a think block was split off, adds
 /// `completion_tokens_details.reasoning_tokens` (a stream-piece approximation
 /// of tokens) so clients can see how much of the budget the reasoning took.
@@ -1182,7 +1169,7 @@ async fn oai_chat_completions(
                         let finish = if !tool_calls.is_empty() {
                             "tool_calls"
                         } else {
-                            oai_finish_reason(stats.completion_tokens, params.max_tokens)
+                            stats.finish_reason(params.max_tokens)
                         };
                         let done_chunk = serde_json::json!({
                             "id": &completion_id,
@@ -1265,7 +1252,7 @@ async fn oai_chat_completions(
                             "choices": [{
                                 "index": 0,
                                 "delta": {},
-                                "finish_reason": oai_finish_reason(stats.completion_tokens, params.max_tokens),
+                                "finish_reason": stats.finish_reason(params.max_tokens),
                             }]
                         });
                         let _ = tx.blocking_send(Ok(sse_data(&done_chunk)));
@@ -1344,11 +1331,11 @@ async fn oai_chat_completions(
                     } else {
                         // No call detected — return the parsed (call-free) content.
                         (serde_json::json!({"role": "assistant", "content": remaining}),
-                         oai_finish_reason(stats.completion_tokens, max_tokens))
+                         stats.finish_reason(max_tokens))
                     }
                 } else {
                     (serde_json::json!({"role": "assistant", "content": split.content}),
-                     oai_finish_reason(stats.completion_tokens, max_tokens))
+                     stats.finish_reason(max_tokens))
                 };
                 if let Some(r) = &split.reasoning {
                     message["reasoning_content"] = serde_json::json!(r);

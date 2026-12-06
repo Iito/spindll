@@ -157,6 +157,7 @@ impl Spindll for SpindllService {
                     token: token.to_string(),
                     done: false,
                     usage: None,
+                    finish_reason: String::new(),
                 };
                 tx.blocking_send(Ok(resp)).is_ok()
             });
@@ -166,10 +167,12 @@ impl Spindll for SpindllService {
                     let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
                 }
                 Ok(stats) => {
+                    let finish_reason = stats.finish_reason(params.max_tokens).to_string();
                     let _ = tx.blocking_send(Ok(GenerateResponse {
                         token: String::new(),
                         done: true,
                         usage: Some(send_usage(stats, start.elapsed().as_secs_f32())),
+                        finish_reason,
                     }));
                 }
             }
@@ -298,7 +301,11 @@ impl Spindll for SpindllService {
                         if !remaining.is_empty() {
                             let _ = tx.blocking_send(Ok(token_resp(&remaining)));
                         }
-                        let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
+                        let finish = if calls.is_empty() {
+                            stats.finish_reason(params.max_tokens)
+                        } else {
+                            "tool_calls"
+                        };
                         let proto_calls = calls
                             .into_iter()
                             .map(|c| crate::proto::ToolCall {
@@ -309,7 +316,7 @@ impl Spindll for SpindllService {
                             .collect();
                         (proto_calls, finish.to_string())
                     } else {
-                        (Vec::new(), "stop".to_string())
+                        (Vec::new(), stats.finish_reason(params.max_tokens).to_string())
                     };
                     let _ = tx.blocking_send(Ok(ChatResponse {
                         token: String::new(),
@@ -704,6 +711,69 @@ mod tests {
         assert_eq!(mlx.base_model, "llama3.1-8b");
 
         assert!(!resp.prefer_format.is_empty());
+    }
+
+    /// A backend whose model replies with `tokens` tokens, or its whole
+    /// budget when that's smaller, as a reply cut at max_tokens does.
+    struct RepliesWith(u32);
+    impl InferenceBackend for RepliesWith {
+        fn load_model(&self, _: &std::path::Path, _: BackendLoadParams) -> anyhow::Result<Box<dyn BackendModel>> {
+            Ok(Box::new(RepliesWith(self.0)))
+        }
+        fn name(&self) -> &str { "llamacpp" }
+    }
+    impl BackendModel for RepliesWith {
+        fn generate(&self, _: &str, p: &EngineParams, on_token: &mut dyn FnMut(&str) -> bool) -> anyhow::Result<GenerateResult> {
+            on_token("word");
+            Ok(GenerateResult { prompt_tokens: 3, completion_tokens: self.0.min(p.max_tokens), cache_hit: false })
+        }
+        fn apply_chat_template(&self, _: &[(String, String)], _: &[crate::engine::tools::ToolSpec], _: &crate::engine::tools::ToolChoice) -> anyhow::Result<String> { Ok("prompt".into()) }
+        fn n_ctx(&self) -> u32 { 2048 }
+        fn size_bytes(&self) -> u64 { 100 }
+        fn kv_bytes_per_token(&self) -> u64 { 1 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    /// The finish_reason on the last frame of a Generate and of a Chat stream,
+    /// from a model that replies with `tokens` tokens, asked for at most 8.
+    async fn finish_reasons(tokens: u32) -> (String, String) {
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        std::fs::File::create(&file).unwrap().set_len(100).unwrap();
+        let mgr = Arc::new(ModelManager::with_backends(vec![Box::new(RepliesWith(tokens))], 0));
+        mgr.load_model("m", &file, None).unwrap();
+        let svc = SpindllService::new(mgr, Arc::new(ModelStore::new(Some(dir.path().to_path_buf()))));
+        let params = Some(crate::proto::GenerateParams { max_tokens: Some(8), ..Default::default() });
+
+        let request = GenerateRequest { model: "m".into(), prompt: "hi".into(), params: params.clone() };
+        let mut frames = svc.generate(Request::new(request)).await.unwrap().into_inner();
+        let mut generate = None;
+        while let Some(frame) = frames.next().await {
+            generate = Some(frame.unwrap());
+        }
+
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![crate::proto::Message { role: "user".into(), content: "hi".into(), ..Default::default() }],
+            params,
+            ..Default::default()
+        };
+        let mut frames = svc.chat(Request::new(request)).await.unwrap().into_inner();
+        let mut chat = None;
+        while let Some(frame) = frames.next().await {
+            chat = Some(frame.unwrap());
+        }
+
+        let (generate, chat) = (generate.unwrap(), chat.unwrap());
+        assert!(generate.done && chat.done, "the last frames say done");
+        (generate.finish_reason, chat.finish_reason)
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_at_max_tokens_finishes_with_length() {
+        assert_eq!(finish_reasons(100).await, ("length".to_string(), "length".to_string()));
+        assert_eq!(finish_reasons(3).await, ("stop".to_string(), "stop".to_string()));
     }
 }
 

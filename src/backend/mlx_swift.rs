@@ -31,7 +31,7 @@ unsafe extern "C" {
     // excluded, or -1 on error. Report that count as completion_tokens, never
     // the number of callback chunks: a token that does not complete a codepoint
     // yields no chunk, so counting chunks under-reports the budget spent and
-    // `oai_finish_reason` reads a real cap hit as "stop" (#81). Each writes the
+    // `GenerateResult::finish_reason` reads a real cap hit as "stop" (#81). Each writes the
     // prompt's token count to `prompt_tokens` once it has one.
     fn mlx_generate(
         handle:        *mut MlxModelHandle,

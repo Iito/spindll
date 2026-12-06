@@ -123,6 +123,20 @@ pub struct GenerateResult {
     pub cache_hit: bool,
 }
 
+impl GenerateResult {
+    /// OpenAI's `finish_reason` for a generation that called no tool:
+    /// `"length"` when it spent its `max_tokens` budget, `"stop"` otherwise.
+    /// Both backends stop at the cap and count every token they sample, so
+    /// reaching the cap is the signal. A `max_tokens` of 0 sets no cap.
+    pub fn finish_reason(&self, max_tokens: u32) -> &'static str {
+        if max_tokens > 0 && self.completion_tokens >= max_tokens {
+            "length"
+        } else {
+            "stop"
+        }
+    }
+}
+
 /// Tokenize `prompt`, prepending BOS but collapsing a double BOS.
 ///
 /// Chat templates emit `bos_token` themselves, so the rendered prompt already
@@ -514,6 +528,22 @@ fn encode_prompt(
     }
     ctx.decode(&mut batch)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod finish_reason_tests {
+    use super::GenerateResult;
+
+    fn spent(completion_tokens: u32) -> GenerateResult {
+        GenerateResult { completion_tokens, ..Default::default() }
+    }
+
+    #[test]
+    fn a_reply_that_reaches_its_budget_finishes_with_length() {
+        assert_eq!(spent(8).finish_reason(8), "length");
+        assert_eq!(spent(7).finish_reason(8), "stop");
+        assert_eq!(spent(500).finish_reason(0), "stop", "0 sets no cap");
+    }
 }
 
 #[cfg(test)]
