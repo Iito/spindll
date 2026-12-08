@@ -10,6 +10,7 @@
 //! already downloaded and caches anything new where the user's own pulls will
 //! find it; or a private, empty cache, for checks that scan the whole cache.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -135,8 +136,8 @@ fn junction(target: &Path, link: &Path) -> Result<()> {
         .arg("/C")
         .arg("mklink")
         .arg("/J")
-        .arg(link)
-        .arg(target)
+        .arg(backslashed(link))
+        .arg(backslashed(target))
         .stdout(std::process::Stdio::null())
         .status()
         .context("running mklink")?;
@@ -144,6 +145,18 @@ fn junction(target: &Path, link: &Path) -> Result<()> {
         bail!("mklink /J {} {} failed", link.display(), target.display());
     }
     Ok(())
+}
+
+/// `path` with each `/` turned into `\`. Windows takes either separator, but
+/// cmd reads `/` as the start of a switch: given `--hf-home C:/Users/me/...`,
+/// mklink stopped at `Invalid switch - "Users".` A path that isn't Unicode
+/// is passed on as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn backslashed(path: &Path) -> OsString {
+    match path.to_str() {
+        Some(s) => s.replace('/', "\\").into(),
+        None => path.as_os_str().to_owned(),
+    }
 }
 
 /// Whether `path` is a Windows junction. `symlink_metadata` reports a
@@ -204,6 +217,8 @@ impl RealState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::Sandbox;
 
     #[test]
@@ -222,6 +237,30 @@ mod tests {
         sandbox.remove(&out).unwrap();
         assert_eq!(std::fs::read(real.join("hub").join("blob")).unwrap(), b"keep me");
         assert!(!out.join("sandbox-t").exists());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn mklink_gets_backslashes() {
+        assert_eq!(super::backslashed(Path::new("C:/Users/me/.cache/huggingface")), r"C:\Users\me\.cache\huggingface");
+        assert_eq!(super::backslashed(Path::new(r"C:/out\sandbox-main\home")), r"C:\out\sandbox-main\home");
+        assert_eq!(super::backslashed(Path::new(r"C:\Users\me")), r"C:\Users\me");
+    }
+
+    /// The cache given as `--hf-home C:/...`, which stopped every check on
+    /// Windows.
+    #[cfg(windows)]
+    #[test]
+    fn links_a_cache_written_with_forward_slashes() {
+        let out = std::env::temp_dir().join(format!("regress-slash-test-{}", std::process::id()));
+        let real = out.join("real-hf");
+        std::fs::create_dir_all(real.join("hub")).unwrap();
+        std::fs::write(real.join("hub").join("blob"), b"keep me").unwrap();
+        let slashed = std::path::PathBuf::from(real.to_str().unwrap().replace('\\', "/"));
+        let sandbox = Sandbox::create(&out, "s", Some(&slashed)).unwrap();
+        assert!(sandbox.hub().join("blob").is_file());
+        sandbox.remove(&out).unwrap();
+        assert_eq!(std::fs::read(real.join("hub").join("blob")).unwrap(), b"keep me");
         std::fs::remove_dir_all(&out).unwrap();
     }
 
