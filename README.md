@@ -40,6 +40,19 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **GPU acceleration** -- Metal (macOS) auto-detected, CUDA / Vulkan (Linux, Windows) supported; the Linux and Windows release binaries are Vulkan builds, and CUDA needs a source build
 - **Embeddable** -- use as a Rust crate in your own project, no subprocess needed
 
+## Performance
+
+How fast a chat starts and runs over the OpenAI-compatible API. Each chat opens with a 2,000-token prompt, and its later turns reuse what the server already read. Medians of 10 runs; the method, the spread and the commands are in [bench/RESULTS.md](bench/RESULTS.md).
+
+| Machine | Backend | Model | Prefill | Decode | First token, first turn | First token, later turns |
+|---|---|---|---:|---:|---:|---:|
+| Apple M4, 16 GB | MLX | Llama 3.1 8B | 209 tok/s | 18.1 tok/s | 9.7 s | 250 ms |
+| Apple M4, 16 GB | GGUF, Metal | Llama 3.1 8B | 195 tok/s | 18.0 tok/s | 10.2 s | 226 ms |
+| RTX 3080, 10 GB | GGUF, CUDA | Llama 3.1 8B | 3,777 tok/s | 111.4 tok/s | 0.52 s | 23 ms |
+| Apple M4, 16 GB | MLX | Qwen2.5 3B | 501 tok/s | 38.5 tok/s | 4.0 s | 124 ms |
+| Apple M4, 16 GB | GGUF, Metal | Qwen2.5 3B | 468 tok/s | 39.8 tok/s | 4.2 s | 111 ms |
+| RTX 3080, 10 GB | GGUF, CUDA | Qwen2.5 3B | 8,491 tok/s | 193.6 tok/s | 0.23 s | 16 ms |
+
 ## CLI
 
 ```

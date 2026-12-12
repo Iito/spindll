@@ -112,6 +112,8 @@ cargo build --release --features cli,bench
 | `--seed N` | 42 | RNG seed |
 | `--prompts P,P,...` | built-in pool | Comma-separated prompts to cycle across runs |
 | `--cooldown N` | 5 | Seconds between phases (thermal/memory settle) |
+| `--prompt-tokens N` | 0 | `bench` only: send each run about N tokens of prose instead of the prompt pool, with a first line of its own so no run reuses another's cache |
+| `--turns N` | 1 | `bench` only, over HTTP (`--phase spin-http`): each later turn of a run sends the chat so far and a short question, as a chat client does |
 
 When `--prompts` is not given, the bench binary cycles through four built-in
 prompts. The cycle starts with the warmup runs, so with the default 3 warmups
@@ -159,6 +161,14 @@ so it is excluded from both the numerator and the time interval. This isolates
 decode speed from prefill effects.
 
 **Total** — wall time for the full streamed response.
+
+**Prefill (tok/s)** — with `--prompt-tokens`: the prompt tokens the server
+read (its usage's `prompt_tokens`, less the `cached_tokens` it reused) over
+the TTFT. Shown for first turns only, since a later turn reads only what is
+new.
+
+**t1 / t2+ rows** — with `--turns`, each engine gets a row for the first turns
+and one for the later ones, whose TTFT shows what the cache saves.
 
 **Mean vs median** — when prompts cycle, mean includes cold-miss runs; median
 better represents steady-state (warm) performance.
