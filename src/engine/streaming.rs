@@ -254,12 +254,7 @@ fn sample_reply(
     on_token: &mut impl FnMut(&str) -> bool,
     mut decoded: impl FnMut(llama_cpp_2::token::LlamaToken),
 ) -> anyhow::Result<u32> {
-    let base = [
-        LlamaSampler::temp(params.temperature),
-        LlamaSampler::top_k(params.top_k),
-        LlamaSampler::top_p(params.top_p, 1),
-        LlamaSampler::dist(params.seed),
-    ];
+    let base = base_samplers(params);
     // A grammar sampler (when set) goes first so it constrains the token set
     // before temperature/top-k/top-p narrow it.
     #[cfg(feature = "grammar")]
@@ -496,6 +491,24 @@ fn live_turn(
         sample_reply(model, ctx, params, &mut batch, last_idx, n_cur, on_token, |t| held.push(t))?;
     span.record("completion_tokens", completion_tokens);
     Ok(GenerateResult { completion_tokens, ..stats })
+}
+
+/// The samplers that pick each token for `params`, after any grammar. At
+/// temperature 0 that's the most likely token every time, which greedy takes
+/// directly. The temperature, top-k, top-p and draw chain takes the same
+/// token, but its temperature step first sets every other logit to minus
+/// infinity, and top-k then sorts all of them, the whole vocabulary, on every
+/// token: on an RTX 3080 that was 0.1 ms of a Llama 3.1 8B's 8.9 ms a token.
+pub(crate) fn base_samplers(params: &GenerateParams) -> Vec<LlamaSampler> {
+    if params.temperature <= 0.0 {
+        return vec![LlamaSampler::greedy()];
+    }
+    vec![
+        LlamaSampler::temp(params.temperature),
+        LlamaSampler::top_k(params.top_k),
+        LlamaSampler::top_p(params.top_p, 1),
+        LlamaSampler::dist(params.seed),
+    ]
 }
 
 /// Snapshot sequence 0's KV state, which holds exactly a prompt's `tokens`,
@@ -985,6 +998,31 @@ mod kv_restore_tests {
         assert!(!second, "a prompt read in full again isn't a cache hit");
         assert!(cold.contains("Paris"), "said {cold:?}");
         assert_eq!(warm, cold);
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn greedy_picks_what_the_full_chain_picks_at_temperature_zero() {
+        let model = small_model();
+        let mut ctx = context(&model, 512);
+        let prompt = tokenize_prompt(&model, "The history of computing is a story of layers. Early machines were");
+        encode_prompt(&model, &mut ctx, &prompt).unwrap();
+        let params = GenerateParams { temperature: 0.0, ..Default::default() };
+        let mut chain = LlamaSampler::chain_simple([
+            LlamaSampler::temp(0.0),
+            LlamaSampler::top_k(params.top_k),
+            LlamaSampler::top_p(params.top_p, 1),
+            LlamaSampler::dist(params.seed),
+        ]);
+        let mut greedy = LlamaSampler::chain_simple(base_samplers(&params));
+        let mut batch = LlamaBatch::new(512, 1);
+        for (step, n_cur) in (prompt.len() as i32..).take(48).enumerate() {
+            let token = chain.sample(&ctx, -1);
+            assert_eq!(greedy.sample(&ctx, -1), token, "step {step}");
+            batch.clear();
+            batch.add(token, n_cur, &[0], true).unwrap();
+            ctx.decode(&mut batch).unwrap();
+        }
     }
 
     #[test]

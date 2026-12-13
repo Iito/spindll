@@ -714,12 +714,7 @@ impl BackendModel for LlamaCppModel {
         }
 
         // Sampling loop — identical to the text path.
-        let mut sampler = LlamaSampler::chain_simple([
-            LlamaSampler::temp(params.temperature),
-            LlamaSampler::top_k(params.top_k),
-            LlamaSampler::top_p(params.top_p, 1),
-            LlamaSampler::dist(params.seed),
-        ]);
+        let mut sampler = LlamaSampler::chain_simple(crate::engine::streaming::base_samplers(params));
 
         let vocab = self.model.vocab();
         let mut decoder = encoding_rs::UTF_8.new_decoder();
