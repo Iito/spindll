@@ -246,12 +246,7 @@ fn try_accept(
         tracing::warn!(limit = per_seq_ctx, kept = tokens.len(), "truncating input prompt");
     }
 
-    let base = [
-        LlamaSampler::temp(req.params.temperature),
-        LlamaSampler::top_k(req.params.top_k),
-        LlamaSampler::top_p(req.params.top_p, 1),
-        LlamaSampler::dist(req.params.seed),
-    ];
+    let base = super::streaming::base_samplers(&req.params);
     // A tool-call grammar goes first, as on the other paths, so a forced
     // tool call comes out valid on a batch slot too.
     #[cfg(feature = "grammar")]
