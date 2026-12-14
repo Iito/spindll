@@ -158,7 +158,8 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            Gemma 2, GPT-OSS, Bitnet, Apertus and Baichuan-M1 keep
                            the f16 cache. Builds without the MLX backend reject any
                            scheme but f16.
---batch-slots <N>          Concurrent sequence slots per model [default: 0 = disabled]
+--batch-slots <N>          Concurrent sequence slots per model, each holding
+                           --ctx-size tokens [default: 0 = disabled]
 --ram-cache[=<SIZE>]       Keep recently-evicted models warm in RAM [default: 4G; no-op on
                            macOS]. Pass a size with =, e.g. --ram-cache=8G
 ```

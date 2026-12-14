@@ -71,6 +71,9 @@ pub struct LoadedModel {
     pub size_bytes: u64,
     /// Memory used by the batch scheduler's GGUF model copy (0 if no scheduler).
     pub scheduler_size_bytes: u64,
+    /// The batch scheduler's slots (0 if no scheduler). Its context holds
+    /// `n_ctx` tokens for each.
+    pub scheduler_slots: usize,
     /// Timestamp of the last inference request (used for LRU eviction).
     pub last_used: RwLock<Instant>,
     /// Number of layers offloaded to GPU.
@@ -151,7 +154,7 @@ fn planned_load_weight_bytes(model_weight: u64, scheduler_weight: u64) -> u64 {
 fn loaded_model_memory_bytes(m: &LoadedModel) -> u64 {
     m.size_bytes
         + m.scheduler_size_bytes
-        + m.model.kv_bytes_per_token() * m.n_ctx as u64
+        + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
 }
 
 /// Bumps `active_requests` for the lifetime of an inference call.
@@ -454,6 +457,14 @@ impl ModelManager {
         // so the snapshot has to happen here, not inside the backend.
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
         let load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
+        // The scheduler's context holds n_ctx tokens for each slot, so an
+        // n_ctx sized from the budget shares the room left after the weights
+        // between them.
+        let load_budget = if self.batch_slots > 1 && format == ModelFormat::Gguf {
+            file_size + load_budget.saturating_sub(file_size) / self.batch_slots as u64
+        } else {
+            load_budget
+        };
 
         let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
 
@@ -532,7 +543,8 @@ impl ModelManager {
             None
         };
 
-        let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
+        let scheduler_slots = if batch_tx.is_some() { self.batch_slots } else { 0 };
+        let scheduler_size_bytes = scheduler_weight_bytes(&format, size_bytes, scheduler_slots);
         let loaded = LoadedModel {
             model,
             file_path: path.to_path_buf(),
@@ -540,6 +552,7 @@ impl ModelManager {
             n_ctx_train,
             size_bytes,
             scheduler_size_bytes,
+            scheduler_slots,
             last_used: RwLock::new(Instant::now()),
             gpu_layers: layers,
             requested_gpu_layers: gpu_layers,
