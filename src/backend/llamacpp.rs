@@ -2,9 +2,10 @@
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
 use std::num::NonZeroU32;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -23,6 +24,7 @@ use crate::engine::streaming::{
 };
 use crate::engine::apply_chat_template_with_fallback;
 use crate::engine::tools::{ToolChoice, ToolSpec};
+use crate::scheduler::budget::ContextRoom;
 #[cfg(feature = "vision")]
 use crate::engine::multimodal::{ContentPart, MultimodalMessage};
 #[cfg(feature = "vision")]
@@ -122,6 +124,9 @@ fn sum_gpu_memory(devices: &[llama_cpp_2::LlamaBackendDevice]) -> GpuMemory {
         })
 }
 
+/// ~8 KB/token across MTL0+CPU compute buffers (n_batch == n_ctx).
+const COMPUTE_BPT: u64 = 8 * 1024;
+
 /// Pure n_ctx sizing logic, separated from model loading for testability.
 ///
 /// `kv_bpt` is pre-computed from the model (KV cache bytes per token).
@@ -138,9 +143,6 @@ fn resolve_n_ctx_pure(
     let user_cap = if user_explicit { requested } else { u32::MAX };
     let train_cap = if n_ctx_train == 0 { u32::MAX } else { n_ctx_train };
     let mut n_ctx = std::cmp::min(user_cap, train_cap);
-
-    // ~8 KB/token across MTL0+CPU compute buffers (n_batch == n_ctx).
-    const COMPUTE_BPT: u64 = 8 * 1024;
 
     if !user_explicit && memory_budget > 0 {
         let bpt = kv_bpt + COMPUTE_BPT;
@@ -253,6 +255,8 @@ impl InferenceBackend for LlamaCppBackend {
         let can_trim = !model.is_recurrent() && !model.is_hybrid();
         Ok(Box::new(LlamaCppModel {
             live: Mutex::new(None),
+            own: Mutex::new(()),
+            room: OnceLock::new(),
             prefix_reuse: AtomicBool::new(true),
             can_trim,
             model,
@@ -287,10 +291,103 @@ struct LiveContext {
     owner: Option<[u8; 32]>,
 }
 
+/// The context a request runs in.
+enum Turn<'a, T> {
+    /// Its model's own: the live context, or with prefix reuse off the one
+    /// the memory budget counts with the model.
+    Own(OwnTurn<'a, T>),
+    /// One beside it, paid for by the room the budget has left, if it keeps
+    /// one.
+    Beside(Option<RoomShare<'a>>),
+}
+
+/// A request's hold on its model's own context. Letting go wakes the
+/// requests waiting for a context.
+struct OwnTurn<'a, T> {
+    guard: Option<MutexGuard<'a, T>>,
+    room: Option<&'a ContextRoom>,
+}
+
+impl<T> Deref for OwnTurn<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.guard.as_ref().expect("held until drop")
+    }
+}
+
+impl<T> DerefMut for OwnTurn<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().expect("held until drop")
+    }
+}
+
+impl<T> Drop for OwnTurn<'_, T> {
+    fn drop(&mut self) {
+        // Unlock first, so a request it wakes finds the context free.
+        self.guard.take();
+        if let Some(room) = self.room {
+            room.came_free();
+        }
+    }
+}
+
+/// What a context beside its model's own took from the room, given back
+/// when the request ends.
+struct RoomShare<'a> {
+    room: &'a ContextRoom,
+    bytes: u64,
+}
+
+impl Drop for RoomShare<'_> {
+    fn drop(&mut self) {
+        self.room.give_back(self.bytes);
+    }
+}
+
+/// Waits for a context of `bytes`: `own` if it's free, or else one beside it
+/// while `room` covers it. `reset` clears what a request left in `own` when
+/// it panicked. With no room kept, a request never waits.
+fn take_turn<'a, T>(
+    own: &'a Mutex<T>,
+    room: Option<&'a ContextRoom>,
+    bytes: u64,
+    reset: impl Fn(&mut T),
+) -> Turn<'a, T> {
+    loop {
+        // Trying `own` with the room locked: a turn that ends between the
+        // try and the wait takes that lock to say so, so it can't be missed.
+        let held = room.map(ContextRoom::lock);
+        match own.try_lock() {
+            Ok(guard) => return Turn::Own(OwnTurn { guard: Some(guard), room }),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                own.clear_poison();
+                let mut guard = poisoned.into_inner();
+                reset(&mut guard);
+                return Turn::Own(OwnTurn { guard: Some(guard), room });
+            }
+            Err(TryLockError::WouldBlock) => {
+                let (Some(room), Some(mut held)) = (room, held) else {
+                    return Turn::Beside(None);
+                };
+                if held.take(bytes) {
+                    return Turn::Beside(Some(RoomShare { room, bytes }));
+                }
+                drop(room.wait(held));
+            }
+        }
+    }
+}
+
 pub struct LlamaCppModel {
     /// The live context, if a request has made one. It must stay declared
     /// before `model`: see `LiveContext::ctx`.
     live: Mutex<Option<LiveContext>>,
+    /// With prefix reuse off, a request's turn at the one context the memory
+    /// budget counts with this model, which `live` takes with it on.
+    own: Mutex<()>,
+    /// Where a context beside the model's own comes from (`set_context_room`).
+    /// Unset, nothing limits them.
+    room: OnceLock<Arc<ContextRoom>>,
     /// Whether requests go through `live` (`set_prefix_reuse`).
     prefix_reuse: AtomicBool,
     /// False for recurrent and hybrid models, which can't drop part of a
@@ -337,8 +434,10 @@ impl LlamaCppModel {
     /// Run a request in the live context, reusing the longest prefix it
     /// shares with the request before, or a state `exact` saved
     /// (`generate_streaming_live`). A request that finds the context busy
-    /// runs beside it (`generate_beside`). `None`, having done nothing, when
-    /// prefix reuse is off: the caller then runs it in a fresh context.
+    /// runs beside it (`generate_beside`), once the memory budget has room
+    /// for another context, and waits for one to come free until then.
+    /// `None`, having done nothing, when prefix reuse is off: the caller then
+    /// runs it in a fresh context.
     pub(crate) fn try_generate_live(
         &self,
         prompt: &str,
@@ -351,17 +450,11 @@ impl LlamaCppModel {
             return None;
         }
         let owner = owner_of(encryption_key);
-        let mut slot = match self.live.try_lock() {
-            Ok(slot) => slot,
-            Err(TryLockError::WouldBlock) => {
+        // A request that panicked mid-way left the KV cache unknown.
+        let mut slot = match take_turn(&self.live, self.room(), self.context_bytes(), |slot| *slot = None) {
+            Turn::Own(slot) => slot,
+            Turn::Beside(_share) => {
                 return Some(self.generate_beside(prompt, params, owner, exact, on_token));
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                // A request panicked mid-way, so the KV cache is unknown.
-                self.live.clear_poison();
-                let mut slot = poisoned.into_inner();
-                *slot = None;
-                slot
             }
         };
         // Another caller's conversation isn't saved for them here: this
@@ -460,8 +553,32 @@ impl LlamaCppModel {
         params: &GenerateParams,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
+        let _turn = self.fresh_turn();
         let mut ctx = self.new_context()?;
         generate_streaming(&self.model, &mut ctx, prompt, params, on_token)
+    }
+
+    /// Wait until a request may make a context for itself alone: the one the
+    /// memory budget counts with this model is free, or the budget has room
+    /// for another. Hold what this returns while the context lives.
+    pub(crate) fn fresh_turn(&self) -> impl Sized + '_ {
+        take_turn(&self.own, self.room(), self.context_bytes(), |_| {})
+    }
+
+    /// Limit the contexts this model's requests open beside its own to what
+    /// `room` covers. The model manager passes its memory budget's room.
+    pub fn set_context_room(&self, room: Arc<ContextRoom>) {
+        let _ = self.room.set(room);
+    }
+
+    fn room(&self) -> Option<&ContextRoom> {
+        self.room.get().map(Arc::as_ref)
+    }
+
+    /// What one of this model's contexts takes: its KV cache and its compute
+    /// buffers.
+    fn context_bytes(&self) -> u64 {
+        (kv_bytes_per_token(&self.model) + COMPUTE_BPT) * self.n_ctx as u64
     }
 }
 
@@ -871,6 +988,94 @@ mod tests {
             let total: usize = warm_up_batches(n_ctx).iter().sum();
             assert!(total <= n_ctx as usize, "n_ctx {n_ctx}: {total} tokens");
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn is_own<T>(turn: &Turn<'_, T>) -> bool {
+        matches!(turn, Turn::Own(_))
+    }
+
+    #[test]
+    fn a_free_model_context_is_taken_first() {
+        let own = Mutex::new(());
+        let room = ContextRoom::new(1_000);
+        assert!(is_own(&take_turn(&own, Some(&room), 100, |_| {})));
+        assert!(room.lock().take(1_000), "the room stayed untouched");
+    }
+
+    #[test]
+    fn a_busy_model_context_opens_one_beside_while_the_room_covers_it() {
+        let own = Mutex::new(());
+        let room = ContextRoom::new(250);
+        let _busy = own.lock().unwrap();
+        let first = take_turn(&own, Some(&room), 100, |_| {});
+        let second = take_turn(&own, Some(&room), 100, |_| {});
+        assert!(matches!(first, Turn::Beside(Some(_))));
+        assert!(matches!(second, Turn::Beside(Some(_))));
+        assert!(!room.lock().take(100), "two contexts took 200 of 250 bytes");
+        drop(first);
+        assert!(room.lock().take(100), "an ended request gave its bytes back");
+    }
+
+    #[test]
+    fn without_a_room_nothing_waits() {
+        let own = Mutex::new(());
+        let _busy = own.lock().unwrap();
+        assert!(matches!(take_turn(&own, None, u64::MAX, |_| {}), Turn::Beside(None)));
+    }
+
+    /// Starts a request on its own thread and says which context it got.
+    fn request(own: &'static Mutex<()>, room: &'static ContextRoom, got: mpsc::Sender<bool>) {
+        std::thread::spawn(move || {
+            let turn = take_turn(own, Some(room), 100, |_| {});
+            got.send(is_own(&turn)).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_full_room_makes_a_request_wait_for_the_model_context() {
+        let own: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let room: &'static ContextRoom = Box::leak(Box::new(ContextRoom::new(50)));
+        let busy = take_turn(own, Some(room), 100, |_| {});
+        assert!(is_own(&busy));
+        let (tx, rx) = mpsc::channel();
+        request(own, room, tx);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "no room: it waits");
+        drop(busy);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok(true), "woken by the release");
+    }
+
+    #[test]
+    fn a_waiting_request_takes_the_room_a_finished_one_gave_back() {
+        let own: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let room: &'static ContextRoom = Box::leak(Box::new(ContextRoom::new(100)));
+        let _busy = take_turn(own, Some(room), 100, |_| {});
+        let beside = take_turn(own, Some(room), 100, |_| {});
+        assert!(matches!(beside, Turn::Beside(Some(_))));
+        let (tx, rx) = mpsc::channel();
+        request(own, room, tx);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "the room is full: it waits");
+        drop(beside);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok(false), "it got the room back");
+    }
+
+    #[test]
+    fn a_context_a_panic_left_is_reset_before_reuse() {
+        let own = Mutex::new(7);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _turn = take_turn(&own, None, 100, |_| {});
+            panic!("a request failed mid-way");
+        }));
+        let Turn::Own(turn) = take_turn(&own, None, 100, |n| *n = 0) else {
+            panic!("the model's context is free again");
+        };
+        assert_eq!(*turn, 0);
     }
 }
 
