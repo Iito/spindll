@@ -128,7 +128,7 @@ struct PendingReload {
 /// A discrete GPU's memory, which the manager keeps its models within. Its
 /// models get evicted from it, least recently used first, before a load that
 /// wouldn't fit, and a model too big for the empty GPU gets only the layers
-/// that fit there.
+/// that fit there, unless the GPU's driver spills into system RAM.
 struct GpuBudget {
     /// Reads the GPUs' memory now: [`crate::backend::llamacpp::discrete_gpu_memory`],
     /// or a fake GPU in tests.
@@ -138,11 +138,16 @@ struct GpuBudget {
     others: Mutex<u64>,
     /// One load at a time, so two loads can't count on the same free memory.
     loading: Mutex<()>,
+    /// Its driver keeps what doesn't fit in system RAM: see
+    /// [`crate::backend::llamacpp::discrete_gpu_spills`]. A model too big for
+    /// it then loads whole, which ran faster there than moving layers to the
+    /// CPU.
+    spills: bool,
 }
 
 impl GpuBudget {
-    fn new(probe: Box<dyn Fn() -> GpuMemory + Send + Sync>) -> Self {
-        Self { probe, others: Mutex::new(0), loading: Mutex::new(()) }
+    fn new(probe: Box<dyn Fn() -> GpuMemory + Send + Sync>, spills: bool) -> Self {
+        Self { probe, others: Mutex::new(0), loading: Mutex::new(()), spills }
     }
 }
 
@@ -318,9 +323,10 @@ impl ModelManager {
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
             gpu: crate::backend::llamacpp::discrete_gpu_memory().map(|_| {
-                GpuBudget::new(Box::new(|| {
-                    crate::backend::llamacpp::discrete_gpu_memory().unwrap_or_default()
-                }))
+                GpuBudget::new(
+                    Box::new(|| crate::backend::llamacpp::discrete_gpu_memory().unwrap_or_default()),
+                    crate::backend::llamacpp::discrete_gpu_spills(),
+                )
             }),
         })
     }
@@ -353,7 +359,7 @@ impl ModelManager {
     /// Give the manager a fake discrete GPU, read through `probe`.
     #[cfg(test)]
     fn with_gpu(mut self, probe: impl Fn() -> GpuMemory + Send + Sync + 'static) -> Self {
-        self.gpu = Some(GpuBudget::new(Box::new(probe)));
+        self.gpu = Some(GpuBudget::new(Box::new(probe), false));
         self
     }
 
@@ -491,8 +497,9 @@ impl ModelManager {
     /// it, by priority and least recently used first, until the model fits
     /// next to the rest. A model too big for the empty GPU evicts every other
     /// model and gets only the layers that fit there; the rest run on the
-    /// CPU. Layers set by hand are kept even then, with a warning. Evicted
-    /// models' reload specs go to `pending`.
+    /// CPU. It keeps all its layers, with a warning, when they were set by
+    /// hand or the GPU's driver spills. Evicted models' reload specs go to
+    /// `pending`.
     fn make_room_on_gpu(
         &self,
         gpu: &GpuBudget,
@@ -529,7 +536,7 @@ impl ModelManager {
             gigabytes(mem.total),
             gigabytes(others),
         );
-        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room, &has);
+        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room, &has, gpu.spills);
         let needed = ask.bytes(layers);
 
         let residents = on_gpu(&self.models.read().unwrap());
@@ -560,8 +567,8 @@ impl ModelManager {
                 .map(str::to_string);
             let Some(victim) = victim else {
                 if needed > room {
-                    // Bigger than the GPU, and loading with the layers set for
-                    // it: `over` says so already.
+                    // Bigger than the GPU, and loading whole: `over` says so
+                    // already.
                     return GpuPlace { layers, room: free, over };
                 }
                 // It fit what other programs left before, not now.
@@ -569,7 +576,7 @@ impl ModelManager {
                     "the {} free for models with no other model of spindll's on the GPU (other programs use the rest)",
                     gigabytes(free),
                 );
-                (layers, over) = fit_on_gpu(name, ask, layers, free, &has);
+                (layers, over) = fit_on_gpu(name, ask, layers, free, &has, gpu.spills);
                 return GpuPlace { layers, room: free, over };
             };
             tracing::warn!(model = %victim, loading = name, free, "evicting model: other programs hold more of the GPU");
@@ -1426,11 +1433,11 @@ where
 }
 
 /// The layers `ask` loads with when `room` bytes of the GPU are for it, and
-/// the note a failed load adds to its error: `layers` when they fit. When
-/// they don't, the most that fit, or `layers` all the same when they were
-/// set by hand, with a warning. `has` says what the room is, for the
-/// messages.
-fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str) -> (u32, Option<String>) {
+/// the note a failed load or request adds to its error: `layers` when they
+/// fit. When they don't, the most that fit; or `layers` all the same, with a
+/// warning, when they were set by hand or the GPU's driver `spills`. `has`
+/// says what the room is, for the messages.
+fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spills: bool) -> (u32, Option<String>) {
     let needed = ask.bytes(layers);
     if needed <= room {
         return (layers, None);
@@ -1440,10 +1447,17 @@ fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str) -> (u
         gigabytes(needed),
         ask.n_ctx,
     );
+    let over = || {
+        let advice = "Put fewer of its layers on the GPU (--gpu-layers) or give it a smaller context (--ctx-size).";
+        Some(format!("{needs}. {advice}"))
+    };
     if ask.set {
         tracing::warn!("{needs}. Loading it with the layers set for it (--gpu-layers {layers}) all the same: it may run slowly, or fail to load.");
-        let advice = "Put fewer of its layers on the GPU (--gpu-layers) or give it a smaller context (--ctx-size).";
-        return (layers, Some(format!("{needs}. {advice}")));
+        return (layers, over());
+    }
+    if spills {
+        tracing::warn!("{needs}. Loading all of its layers anyway: the GPU's driver keeps what doesn't fit in system RAM, where it runs slower. A smaller context (--ctx-size) needs less of it.");
+        return (layers, over());
     }
     let fit = ask.shape.layers_that_fit(room, ask.n_ctx, layers, ask.scheduler);
     tracing::warn!(
@@ -2871,6 +2885,18 @@ mod gpu_budget_tests {
         s.load("a").unwrap();
         s.load_with("big", LoadOptions { gpu_layers: Some(999), ..Default::default() }).unwrap();
         // Every other model leaves the GPU for it all the same.
+        assert_eq!(s.loaded(), ["big"]);
+        assert_eq!(s.layers("big"), 999);
+    }
+
+    #[test]
+    fn a_model_too_big_for_a_gpu_whose_driver_spills_loads_whole() {
+        let mut s = Setup::new();
+        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.load("a").unwrap();
+        s.load("big").unwrap();
+        // Every other model leaves the GPU, and the driver keeps what doesn't
+        // fit in system RAM.
         assert_eq!(s.loaded(), ["big"]);
         assert_eq!(s.layers("big"), 999);
     }
