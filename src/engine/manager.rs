@@ -150,10 +150,11 @@ struct PendingReload {
     mmproj_path: Option<PathBuf>,
 }
 
-/// A discrete GPU's memory, which the manager keeps its models within. Its
+/// A GPU's memory, which the manager keeps its models within: a discrete
+/// GPU's own, or on a Mac the part of RAM Metal recommends for its GPU. Its
 /// models get evicted from it, least recently used first, before a load that
 /// wouldn't fit, and a model too big for the empty GPU gets only the layers
-/// that fit there, unless the GPU's driver spills into system RAM.
+/// that fit there, unless the GPU's memory spills into system RAM.
 struct GpuBudget {
     /// Reads the GPUs' memory now: [`crate::backend::llamacpp::discrete_gpu_memory`],
     /// or a fake GPU in tests.
@@ -163,16 +164,34 @@ struct GpuBudget {
     others: Mutex<u64>,
     /// One load at a time, so two loads can't count on the same free memory.
     loading: Mutex<()>,
-    /// Its driver keeps what doesn't fit in system RAM: see
-    /// [`crate::backend::llamacpp::discrete_gpu_spills`]. A model too big for
-    /// it then loads whole, which ran faster there than moving layers to the
-    /// CPU.
-    spills: bool,
+    /// What happens to memory past the GPU's, when it isn't refused: a model
+    /// too big for the GPU then loads whole, with this in its warning. NVIDIA's
+    /// driver keeps it in system RAM for CUDA on Windows (see
+    /// [`crate::backend::llamacpp::discrete_gpu_spills`]), which ran faster
+    /// than moving layers to the CPU, and macOS pages a Mac's.
+    spill: Option<&'static str>,
 }
 
+/// [`GpuBudget::spill`] for CUDA on Windows.
+const CUDA_SPILL: &str = "the GPU's driver keeps what doesn't fit in system RAM, where it runs slower";
+
+/// [`GpuBudget::spill`] on a Mac.
+const METAL_SPILL: &str = "past Metal's recommended limit, macOS pages the GPU's memory, which runs slower";
+
 impl GpuBudget {
-    fn new(probe: Box<dyn Fn() -> GpuMemory + Send + Sync>, spills: bool) -> Self {
-        Self { probe, others: Mutex::new(0), loading: Mutex::new(()), spills }
+    fn new(probe: Box<dyn Fn() -> GpuMemory + Send + Sync>, spill: Option<&'static str>) -> Self {
+        Self { probe, others: Mutex::new(0), loading: Mutex::new(()), spill }
+    }
+
+    /// The discrete GPU's budget, or on a Mac Metal's, or `None` without
+    /// either.
+    fn detect() -> Option<Self> {
+        use crate::backend::llamacpp::{discrete_gpu_memory, discrete_gpu_spills, metal_gpu_memory};
+        if discrete_gpu_memory().is_some() {
+            let probe = Box::new(|| discrete_gpu_memory().unwrap_or_default());
+            return Some(Self::new(probe, discrete_gpu_spills().then_some(CUDA_SPILL)));
+        }
+        metal_gpu_memory().map(|_| Self::new(Box::new(|| metal_gpu_memory().unwrap_or_default()), Some(METAL_SPILL)))
     }
 }
 
@@ -245,7 +264,8 @@ pub struct ModelManager {
     /// The batch schedulers' threads, joined when the manager drops (see its
     /// `Drop`).
     batch_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    /// The discrete GPU's budget, `None` without one (Apple Silicon included).
+    /// The GPU's budget: a discrete GPU's memory, or on a Mac Metal's
+    /// recommended part of RAM. `None` without either.
     gpu: Option<GpuBudget>,
 }
 
@@ -349,12 +369,7 @@ impl ModelManager {
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
-            gpu: crate::backend::llamacpp::discrete_gpu_memory().map(|_| {
-                GpuBudget::new(
-                    Box::new(|| crate::backend::llamacpp::discrete_gpu_memory().unwrap_or_default()),
-                    crate::backend::llamacpp::discrete_gpu_spills(),
-                )
-            }),
+            gpu: GpuBudget::detect(),
         })
     }
 
@@ -386,7 +401,7 @@ impl ModelManager {
     /// Give the manager a fake discrete GPU, read through `probe`.
     #[cfg(test)]
     fn with_gpu(mut self, probe: impl Fn() -> GpuMemory + Send + Sync + 'static) -> Self {
-        self.gpu = Some(GpuBudget::new(Box::new(probe), false));
+        self.gpu = Some(GpuBudget::new(Box::new(probe), None));
         self
     }
 
@@ -537,8 +552,8 @@ impl ModelManager {
     /// next to the rest. A model too big for the empty GPU evicts every other
     /// model and gets only the layers that fit there; the rest run on the
     /// CPU. It keeps all its layers, with a warning, when they were set by
-    /// hand or the GPU's driver spills. Evicted models' reload specs go to
-    /// `pending`.
+    /// hand or the GPU's memory spills (see [`GpuBudget::spill`]). Evicted
+    /// models' reload specs go to `pending`.
     fn make_room_on_gpu(
         &self,
         gpu: &GpuBudget,
@@ -593,7 +608,7 @@ impl ModelManager {
                 kept.join(", "),
             )
         };
-        let spills = gpu.spills && kept.is_empty();
+        let spills = gpu.spill.filter(|_| kept.is_empty());
         let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room.saturating_sub(kept_bytes), &has, spills);
         let needed = ask.bytes(layers);
 
@@ -897,9 +912,15 @@ impl ModelManager {
         };
 
         let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
-        let gpu_bytes = gpu_ask.as_ref().map_or(0, |ask| match batch_tx {
-            Some(_) => ask.shape.bytes_with_scheduler(n_ctx, layers),
-            None => ask.shape.bytes(n_ctx, layers),
+        let gpu_bytes = gpu_ask.as_ref().map_or(0, |ask| {
+            // An MLX model's KV cache grows with what it holds, and an
+            // automatic context leaves it its trained length: it counts at
+            // the context it was counted with.
+            let n_ctx = if format == ModelFormat::Mlx { n_ctx.min(ask.n_ctx) } else { n_ctx };
+            match batch_tx {
+                Some(_) => ask.shape.bytes_with_scheduler(n_ctx, layers),
+                None => ask.shape.bytes(n_ctx, layers),
+            }
         });
         if gpu_bytes > 0 {
             tracing::info!(name, n_ctx, gpu_layers = layers, gpu_mib = gpu_bytes >> 20, "model counted against the GPU's memory");
@@ -1548,7 +1569,7 @@ fn no_room_beside_kept(
 /// fit. When they don't, the most that fit; or `layers` all the same, with a
 /// warning, when they were set by hand or the GPU's driver `spills`. `has`
 /// says what the room is, for the messages.
-fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spills: bool) -> (u32, Option<String>) {
+fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spills: Option<&str>) -> (u32, Option<String>) {
     let needed = ask.bytes(layers);
     if needed <= room {
         return (layers, None);
@@ -1566,8 +1587,8 @@ fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spill
         tracing::warn!("{needs}. Loading it with the layers set for it (--gpu-layers {layers}) all the same: it may run slowly, or fail to load.");
         return (layers, over());
     }
-    if spills {
-        tracing::warn!("{needs}. Loading all of its layers anyway: the GPU's driver keeps what doesn't fit in system RAM, where it runs slower. A smaller context (--ctx-size) needs less of it.");
+    if let Some(spill) = spills {
+        tracing::warn!("{needs}. Loading all of it anyway: {spill}. A smaller context (--ctx-size) needs less of it.");
         return (layers, over());
     }
     let fit = ask.shape.layers_that_fit(room, ask.n_ctx, layers, ask.scheduler);
@@ -3075,7 +3096,7 @@ mod gpu_budget_tests {
     #[test]
     fn a_model_too_big_for_a_gpu_whose_driver_spills_loads_whole() {
         let mut s = Setup::new();
-        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.mgr.gpu.as_mut().unwrap().spill = Some(CUDA_SPILL);
         s.load("a").unwrap();
         s.load("big").unwrap();
         // Every other model leaves the GPU, and the driver keeps what doesn't
@@ -3089,14 +3110,14 @@ mod gpu_budget_tests {
         // The driver spills at load, but no request's context fits next to
         // the weights.
         let mut s = Setup::with_limits(u64::MAX, 1280 * MIB);
-        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.mgr.gpu.as_mut().unwrap().spill = Some(CUDA_SPILL);
         s.load("big").unwrap();
         let err = s.mgr.generate("big", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
         assert!(err.contains("failed to create context"), "{err}");
         assert!(err.contains("big needs about 1.3 GB of GPU memory with a 2048-token context"), "{err}");
         // A model that fit has nothing to add to its errors.
         let mut s = Setup::with_limits(u64::MAX, 0);
-        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.mgr.gpu.as_mut().unwrap().spill = Some(CUDA_SPILL);
         s.load("a").unwrap();
         let err = s.mgr.generate("a", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
         assert_eq!(err, "failed to create context: null reference from llama.cpp");
@@ -3308,7 +3329,7 @@ mod gpu_budget_tests {
     #[test]
     fn a_model_next_to_one_of_a_higher_priority_does_not_spill_into_it() {
         let mut s = Setup::new();
-        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.mgr.gpu.as_mut().unwrap().spill = Some(CUDA_SPILL);
         s.load_with("a", LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
         s.load("big").unwrap();
         // Where the driver spills, big alone would load whole; next to a, it
