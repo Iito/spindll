@@ -63,7 +63,7 @@ spindll rm <model> [flags]            # delete a local model, alias: remove (pro
 spindll run <model> "prompt" [flags]   # one-shot inference (no server)
 spindll bench <model> [other]         # benchmark one or two models (needs --features bench)
 spindll serve [model] [options]       # start gRPC + HTTP server, optionally preloading a model
-spindll load <model> [--port N]       # load a model into a running server
+spindll load <model> [flags]          # load a model into a running server (--priority, --port)
 spindll unload <model> [--port N]     # drop a model from memory (stays on disk)
 spindll import [OPTIONS]              # import models (from Ollama, HuggingFace cache, or file path)
 spindll status                        # query a running server
@@ -139,6 +139,9 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            (repeatable), such as the name a reverse proxy sends.
 --ctx-size <N>             Context window size [default: 2048]
 --gpu-layers <N>           GPU layers (omit to auto-detect)
+--priority <P>             Eviction priority of the preloaded model: low, normal or
+                           high [default: normal]. Low goes first when memory runs
+                           short, and a load never evicts a model of higher priority
 --budget <SIZE>            Memory budget, e.g. "8G". Default: what a model can
                            take before the system starts swapping (on macOS,
                            counted from the compressor's swap line; the kernel's

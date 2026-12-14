@@ -125,10 +125,13 @@ curl -X POST http://localhost:8080/load \
 |-------|------|----------|---------|
 | `model` | string | yes | |
 | `gpu_layers` | integer | no | server default |
+| `priority` | string | no | `normal` |
 
 `model` takes any name the store resolves (`llama3.1:8b`, a registry key, a repo name). The model loads under its canonical registry key, and `already_loaded` is checked against that key. `gpu_layers` applies to GGUF models only. Leaving it out, or passing a negative value, uses the server default: `spindll serve --gpu-layers`, or every layer when the build has GPU support.
 
-A name that doesn't resolve returns 404, and a failed load returns 500, both as `{"error": "..."}`.
+`priority` is `low`, `normal` or `high`. When memory runs short, low-priority models are evicted first and high-priority ones last, and a load never evicts a model of a higher priority than its own. On a discrete GPU such a load gets the layers that fit next to those models instead; in system RAM it fails, naming them.
+
+A name that doesn't resolve returns 404, an unknown `priority` 400, and a failed load 500, all as `{"error": "..."}`.
 
 ## POST /pull
 
