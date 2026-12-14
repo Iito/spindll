@@ -209,6 +209,8 @@ struct GpuAsk {
     /// Set by hand, with `--gpu-layers` or in the load request: kept even
     /// when they don't fit.
     set: bool,
+    /// Its layers can't move to the CPU: MLX runs every one on the GPU.
+    whole: bool,
 }
 
 impl GpuAsk {
@@ -560,7 +562,7 @@ impl ModelManager {
         name: &str,
         ask: &GpuAsk,
         pending: &mut Vec<PendingReload>,
-    ) -> GpuPlace {
+    ) -> anyhow::Result<GpuPlace> {
         let on_gpu = |models: &HashMap<String, LoadedModel>| -> Vec<(String, u64, EvictionPriority, Instant)> {
             models
                 .iter()
@@ -572,7 +574,7 @@ impl ModelManager {
         let mem = (gpu.probe)();
         if mem.total == 0 {
             // The GPU stopped reporting its memory: nothing to budget against.
-            return GpuPlace { layers: ask.layers, room: u64::MAX, over: None };
+            return Ok(GpuPlace { layers: ask.layers, room: u64::MAX, over: None });
         }
         let others = {
             let mut others = gpu.others.lock().unwrap();
@@ -609,7 +611,7 @@ impl ModelManager {
             )
         };
         let spills = gpu.spill.filter(|_| kept.is_empty());
-        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room.saturating_sub(kept_bytes), &has, spills);
+        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room.saturating_sub(kept_bytes), &has, spills)?;
         let needed = ask.bytes(layers);
 
         let victims: Vec<String> = gpu_evictions(
@@ -633,7 +635,7 @@ impl ModelManager {
             let free = (gpu.probe)().free.saturating_sub(gpu_budget::MARGIN);
             if needed <= free {
                 let used: u64 = on_gpu(&self.models.read().unwrap()).iter().map(|r| r.1).sum();
-                return GpuPlace { layers, room: room.saturating_sub(used).min(free), over };
+                return Ok(GpuPlace { layers, room: room.saturating_sub(used).min(free), over });
             }
             let residents = on_gpu(&self.models.read().unwrap());
             let victim = pick_evict_victim(
@@ -647,15 +649,15 @@ impl ModelManager {
                 if needed > room.saturating_sub(kept_bytes) {
                     // Bigger than the GPU, and loading whole: `over` says so
                     // already.
-                    return GpuPlace { layers, room: free, over };
+                    return Ok(GpuPlace { layers, room: free, over });
                 }
                 // It fit what other programs left before, not now.
                 let has = format!(
                     "the {} free for models with no other model of spindll's on the GPU (other programs use the rest)",
                     gigabytes(free),
                 );
-                (layers, over) = fit_on_gpu(name, ask, layers, free, &has, spills);
-                return GpuPlace { layers, room: free, over };
+                (layers, over) = fit_on_gpu(name, ask, layers, free, &has, spills)?;
+                return Ok(GpuPlace { layers, room: free, over });
             };
             tracing::warn!(model = %victim, loading = name, free, "evicting model: other programs hold more of the GPU");
             pending.extend(self.evict(&victim));
@@ -787,6 +789,7 @@ impl ModelManager {
                 scheduler,
                 layers,
                 set: gpu_layers.is_some() || self.gpu_layers_set,
+                whole: format == ModelFormat::Mlx,
             }),
             _ => None,
         };
@@ -798,6 +801,7 @@ impl ModelManager {
         for spec in pending_reloads {
             self.arm_reload_watcher(spec);
         }
+        let place = place.transpose()?;
         let layers = place.as_ref().map_or(layers, |p| p.layers);
         // An automatic context grows into the room the model finds. One that
         // fills the GPU, its layers cut to fit or loaded past it as set by
@@ -1567,12 +1571,20 @@ fn no_room_beside_kept(
 /// The layers `ask` loads with when `room` bytes of the GPU are for it, and
 /// the note a failed load or request adds to its error: `layers` when they
 /// fit. When they don't, the most that fit; or `layers` all the same, with a
-/// warning, when they were set by hand or the GPU's driver `spills`. `has`
-/// says what the room is, for the messages.
-fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spills: Option<&str>) -> (u32, Option<String>) {
+/// warning, when they were set by hand or the GPU's memory `spills` (what
+/// happens to the rest). A model that can't run part of its layers on the
+/// CPU and can't spill fails. `has` says what the room is, for the messages.
+fn fit_on_gpu(
+    name: &str,
+    ask: &GpuAsk,
+    layers: u32,
+    room: u64,
+    has: &str,
+    spills: Option<&str>,
+) -> anyhow::Result<(u32, Option<String>)> {
     let needed = ask.bytes(layers);
     if needed <= room {
-        return (layers, None);
+        return Ok((layers, None));
     }
     let needs = format!(
         "{name} needs about {} of GPU memory with a {}-token context, more than {has}",
@@ -1585,18 +1597,21 @@ fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spill
     };
     if ask.set {
         tracing::warn!("{needs}. Loading it with the layers set for it (--gpu-layers {layers}) all the same: it may run slowly, or fail to load.");
-        return (layers, over());
+        return Ok((layers, over()));
     }
     if let Some(spill) = spills {
         tracing::warn!("{needs}. Loading all of it anyway: {spill}. A smaller context (--ctx-size) needs less of it.");
-        return (layers, over());
+        return Ok((layers, over()));
+    }
+    if ask.whole {
+        anyhow::bail!("{needs}. An MLX model runs all of its layers on the GPU, so it can't load there.");
     }
     let fit = ask.shape.layers_that_fit(room, ask.n_ctx, layers, ask.scheduler);
     tracing::warn!(
         "{needs}: {fit} of its {} layers go on the GPU, and the rest run on the CPU, slower. A smaller context (--ctx-size) keeps more of them on the GPU.",
         ask.shape.n_layer,
     );
-    (fit, None)
+    Ok((fit, None))
 }
 
 /// Which models leave the GPU, in eviction order, for `needed` more bytes to
@@ -2900,6 +2915,8 @@ mod gpu_budget_tests {
     /// `fails_above` bytes there fails, as on a GPU whose driver doesn't
     /// spill into system RAM.
     struct GpuBackend {
+        /// "llamacpp", or "mlx" for models in a directory.
+        name: &'static str,
         gpu: FakeGpu,
         weights: HashMap<&'static str, u64>,
         loads: Arc<Mutex<Vec<Load>>>,
@@ -2942,7 +2959,7 @@ mod gpu_budget_tests {
             let fails = weights > self.requests_fail_above;
             Ok(Box::new(GpuModel { weights, used: self.gpu.used.clone(), fails }))
         }
-        fn name(&self) -> &str { "llamacpp" }
+        fn name(&self) -> &str { self.name }
         fn gpu_shape(&self, path: &Path, _mmproj_path: Option<&Path>) -> Option<GpuShape> {
             Some(GpuShape { weights: self.weights_of(path), n_layer: LAYERS, n_ctx_train: 4096, ..Default::default() })
         }
@@ -3018,15 +3035,21 @@ mod gpu_budget_tests {
         fn with_limits(load: u64, requests: u64) -> Self {
             let gpu = FakeGpu::new(2048 * MIB, 256 * MIB);
             let loads = Arc::new(Mutex::new(Vec::new()));
-            let weights = HashMap::from([("a.gguf", A), ("b.gguf", B), ("c.gguf", C), ("big.gguf", BIG)]);
-            let backend = GpuBackend {
+            let weights = HashMap::from([
+                ("a.gguf", A), ("b.gguf", B), ("c.gguf", C), ("big.gguf", BIG),
+                // MLX models, in directories.
+                ("small-mlx", C), ("big-mlx", BIG),
+            ]);
+            let backend = |name| GpuBackend {
+                name,
                 gpu: gpu.clone(),
-                weights,
+                weights: weights.clone(),
                 loads: loads.clone(),
                 fails_above: load,
                 requests_fail_above: requests,
             };
-            let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0).with_gpu(gpu.probe());
+            let backends: Vec<Box<dyn InferenceBackend>> = vec![Box::new(backend("llamacpp")), Box::new(backend("mlx"))];
+            let mut mgr = ModelManager::with_backends(backends, 0).with_gpu(gpu.probe());
             // Every layer on the GPU, as on a CUDA or Vulkan build.
             mgr.default_gpu_layers = 999;
             Self { mgr, gpu, loads, dir: tempfile::tempdir().unwrap() }
@@ -3044,6 +3067,13 @@ mod gpu_budget_tests {
             let path = self.dir.path().join(format!("{name}.gguf"));
             std::fs::write(&path, b"GGUF").unwrap();
             self.mgr.load_model_with_options(name, &path, opts)
+        }
+
+        /// An MLX model: a directory.
+        fn load_mlx(&self, name: &str) -> anyhow::Result<()> {
+            let path = self.dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            self.mgr.load_model_with_options(name, &path, LoadOptions::default())
         }
 
         fn loaded(&self) -> Vec<String> {
@@ -3121,6 +3151,28 @@ mod gpu_budget_tests {
         s.load("a").unwrap();
         let err = s.mgr.generate("a", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
         assert_eq!(err, "failed to create context: null reference from llama.cpp");
+    }
+
+    #[test]
+    fn an_mlx_model_that_cant_fit_beside_one_of_a_higher_priority_fails() {
+        // As on a Mac, where macOS pages past Metal's limit.
+        let mut s = Setup::new();
+        s.mgr.gpu.as_mut().unwrap().spill = Some(METAL_SPILL);
+        s.load_with("a", LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        // 416 MB fit in the 564 a leaves, whole.
+        s.load_mlx("small-mlx").unwrap();
+        assert_eq!(s.layers("small-mlx"), 999);
+        // 1316 MB don't, and MLX can't move layers to the CPU.
+        let err = s.load_mlx("big-mlx").unwrap_err().to_string();
+        assert!(err.contains("big-mlx needs about 1.3 GB of GPU memory"), "{err}");
+        assert!(err.contains("next to models of higher priority (a)"), "{err}");
+        assert!(err.contains("An MLX model runs all of its layers on the GPU"), "{err}");
+        assert!(s.loaded().contains(&"a".to_string()));
+        // Alone, it loads whole and macOS pages the rest.
+        let mut s = Setup::new();
+        s.mgr.gpu.as_mut().unwrap().spill = Some(METAL_SPILL);
+        s.load_mlx("big-mlx").unwrap();
+        assert_eq!(s.layers("big-mlx"), 999);
     }
 
     #[test]
@@ -3261,7 +3313,7 @@ mod gpu_budget_tests {
         let dir = tempfile::tempdir().unwrap();
         let gpu = FakeGpu::new(2048 * MIB, 0);
         let weights = HashMap::from([("a.gguf", A), ("big.gguf", BIG)]);
-        let backend = GpuBackend { gpu, weights, loads: Arc::default(), fails_above: u64::MAX, requests_fail_above: u64::MAX };
+        let backend = GpuBackend { name: "llamacpp", gpu, weights, loads: Arc::default(), fails_above: u64::MAX, requests_fail_above: u64::MAX };
         let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0);
         mgr.default_gpu_layers = 999;
         for name in ["a", "big"] {
