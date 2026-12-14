@@ -354,10 +354,12 @@ impl MlxSwiftEngine {
     }
 
     /// Waits until the bridge has saved the last chat, whose reply ended before
-    /// the save (see `pending_save`).
+    /// the save (see `pending_save`). The lock is held across the join, so a
+    /// second caller waits here too rather than finding nothing pending and
+    /// reaching the bridge mid-save.
     fn wait_for_save(&self) {
-        let pending = self.pending_save.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(join) = pending else { return };
+        let mut pending = self.pending_save.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(join) = pending.take() else { return };
         match join.join() {
             Ok((code, _)) if code < 0 => {
                 tracing::warn!(code, "the MLX bridge failed after a chat's reply ended");
