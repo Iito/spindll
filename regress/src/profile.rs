@@ -57,6 +57,12 @@ pub enum Device {
 }
 
 impl Device {
+    /// Whether models run in a GPU's own memory, which spindll budgets
+    /// apart from system RAM.
+    pub fn is_discrete_gpu(self) -> bool {
+        matches!(self, Device::Vulkan | Device::Cuda)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Device::Metal => "metal",
@@ -133,6 +139,23 @@ pub const MLX_VISION_REVISION: &str = "69cb5195f414ceb6398c5581254673d2c6c8d0d8"
 /// doesn't name as a stop token: 770 MB.
 pub const MLX_STOP: &str = "mlx-community/gemma-3-1b-it-4bit";
 pub const MLX_STOP_REVISION: &str = "2d44e83dc9e80843d22fb941d3d699a0b1351aa6";
+
+/// Two models that don't both fit a 10 GB GPU at [`GPU_CTX`] tokens: about
+/// 7.0 GB and 6.0 GB by spindll's estimate, each fine alone. 4.9 GB and
+/// 3.3 GB to download, so the `gpu` group runs only when named.
+pub const GPU_FIRST: Gguf = Gguf {
+    repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+    quant: "Q4_K_M",
+    file: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+    revision: "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
+};
+pub const GPU_SECOND: Gguf = Gguf {
+    repo: "ggml-org/gemma-3-4b-it-GGUF",
+    quant: "Q4_K_M",
+    file: "gemma-3-4b-it-Q4_K_M.gguf",
+    revision: "d0976223747697cb51e056d85c532013931fe52e",
+};
+pub const GPU_CTX: &str = "16384";
 
 /// The smallest chat model in the Ollama library: 92 MB. Ollama pulls land in
 /// spindll's own store, so every run downloads it again.

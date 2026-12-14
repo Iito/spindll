@@ -26,7 +26,9 @@ const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
 const QUICK_LIMIT: Duration = Duration::from_secs(60);
 const SERVER_READY_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-pub const GROUPS: [&str; 6] = ["store", "run", "vision", "server", "mlx", "cleanup"];
+pub const GROUPS: [&str; 7] = ["store", "run", "vision", "server", "mlx", "cleanup", "gpu"];
+/// `gpu` downloads 8 GB of models, so it runs only when named.
+pub const DEFAULT_GROUPS: [&str; 6] = ["store", "run", "vision", "server", "mlx", "cleanup"];
 
 pub struct Settings {
     pub profile: Profile,
@@ -146,6 +148,7 @@ impl Suite {
                 "server" => self.server(),
                 "mlx" => self.mlx(),
                 "cleanup" => self.cleanup(),
+                "gpu" => self.gpu(),
                 _ => {}
             }
         }
@@ -484,6 +487,68 @@ impl Suite {
                 Ok(found.logs(rm.logs()))
             });
         }
+    }
+
+    // ---- gpu ---------------------------------------------------------------
+
+    /// Pull `model` into the main sandbox.
+    fn pull_gguf(&mut self, label: &str, model: &profile::Gguf) -> Result<Found> {
+        let ran = self.run_main(label, &["pull", model.repo, "--gguf", "--quant", model.quant], PULL_LIMIT)?;
+        if !ran.ok() {
+            return Ok(Found::fail(ran.failure()).logs(ran.logs()));
+        }
+        let revision = self.revision(model.repo);
+        let mut detail = format!("{} ({})", model.repo, model.quant);
+        if revision.as_deref() != Some(model.revision) {
+            detail.push_str(&format!("; revision {} instead of {}", revision.as_deref().unwrap_or("?"), &model.revision[..8]));
+        }
+        Ok(Found::pass(detail).logs(ran.logs()))
+    }
+
+    /// Two models that don't both fit a discrete GPU: the second evicts the
+    /// first and runs as fast as it does alone, where it used to load next to
+    /// it and run partly from system RAM.
+    fn gpu(&mut self) {
+        if !self.settings.device.is_discrete_gpu() {
+            self.check("gpu.pair", "a second model that doesn't fit evicts the first", |_| {
+                Ok(Found::skip("not a discrete GPU: models here budget against system RAM"))
+            });
+            return;
+        }
+        let (first, second) = (&profile::GPU_FIRST, &profile::GPU_SECOND);
+        for (id, label, model) in [("gpu.pull-first", "pull-gpu-first", first), ("gpu.pull-second", "pull-gpu-second", second)] {
+            if !self.check(id, &format!("pull {}", model.repo), |s| s.pull_gguf(label, model)) {
+                return;
+            }
+        }
+        let extra = ["--ctx-size", profile::GPU_CTX];
+        let Some(mut server) = self.start_server_with("gpu.start-alone", &format!("serve {} alone", second.repo), second.repo, "serve-gpu-alone", &extra) else {
+            return;
+        };
+        let (base, logs) = (server.base(), server.logs());
+        let mut alone = None;
+        self.check("gpu.alone", &format!("{} alone, for its speed", second.repo), |s| {
+            timed_chat(&s.client, &base, second.repo)?;
+            let warm = timed_chat(&s.client, &base, second.repo)?;
+            let found = speed_verdict(&warm, 1.0).logs(logs.clone());
+            alone = Some(warm);
+            Ok(found)
+        });
+        server.stop();
+        let Some(alone) = alone else { return };
+        let Some(mut server) = self.start_server_with("gpu.start-pair", &format!("serve {}", first.repo), first.repo, "serve-gpu-pair", &extra) else {
+            return;
+        };
+        let (base, logs) = (server.base(), server.logs());
+        self.check("gpu.pair", "a second model that doesn't fit next to the first evicts it and runs as fast as alone", |s| {
+            timed_chat(&s.client, &base, first.repo)?;
+            timed_chat(&s.client, &base, second.repo)?;
+            let warm = timed_chat(&s.client, &base, second.repo)?;
+            let (_, status) = http::get_json(&s.client, &format!("{base}/v1/status"))?;
+            let loaded = status["models"]["loaded_models"].to_string();
+            Ok(pair_verdict(&alone, &warm, &loaded).logs(logs.clone()))
+        });
+        server.stop();
     }
 
     // ---- server ------------------------------------------------------------
@@ -1037,6 +1102,19 @@ fn timed_chat(client: &Client, base: &str, model: &str) -> Result<Timed> {
     Ok(Timed { status, tokens, elapsed })
 }
 
+/// The second model next to the first must keep 80% of its speed alone. On
+/// an RTX 3080, spilling into system RAM cost gemma2:9b 40 to 87%.
+fn pair_verdict(alone: &Timed, paired: &Timed, loaded: &str) -> Found {
+    if alone.status != 200 || paired.status != 200 {
+        return Found::fail(format!("HTTP {} alone, {} next to the first model", alone.status, paired.status));
+    }
+    let tok_s = |t: &Timed| t.tokens as f64 / t.elapsed.as_secs_f64();
+    let (a, p) = (tok_s(alone), tok_s(paired));
+    let detail = format!("{p:.0} tokens/s next to the first model, {a:.0} alone; loaded after: {loaded}");
+    let metrics = json!({"alone_tok_s": (a * 10.0).round() / 10.0, "paired_tok_s": (p * 10.0).round() / 10.0});
+    if p >= 0.8 * a { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
+}
+
 /// Fails only when the first chat took both three times the second and over
 /// a second more, which is what compiling on first use looks like.
 fn first_request_verdict(first: &Timed, second: &Timed) -> Found {
@@ -1331,6 +1409,15 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
         assert_eq!(speed_verdict(&timed(400, 64), 150.0).outcome, Outcome::Pass); // 160 tokens/s
         assert_eq!(speed_verdict(&timed(500, 64), 150.0).outcome, Outcome::Fail); // 128 tokens/s
         assert_eq!(speed_verdict(&timed(100, 0), 5.0).outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn a_second_model_keeps_most_of_its_speed_alone() {
+        let alone = timed(700, 64); // 91 tokens/s
+        assert_eq!(pair_verdict(&alone, &timed(800, 64), "[]").outcome, Outcome::Pass); // 80 tokens/s
+        assert_eq!(pair_verdict(&alone, &timed(1200, 64), "[]").outcome, Outcome::Fail); // 53 tokens/s
+        let refused = Timed { status: 500, ..timed(10, 0) };
+        assert_eq!(pair_verdict(&alone, &refused, "[]").outcome, Outcome::Fail);
     }
 
     #[test]
