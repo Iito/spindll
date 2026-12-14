@@ -10,7 +10,9 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 
 use crate::engine::streaming::{GenerateParams, GenerateResult};
 use crate::engine::tools::{ToolChoice, ToolSpec};
@@ -32,7 +34,9 @@ unsafe extern "C" {
     // the number of callback chunks: a token that does not complete a codepoint
     // yields no chunk, so counting chunks under-reports the budget spent and
     // `GenerateResult::finish_reason` reads a real cap hit as "stop" (#81). Each writes the
-    // prompt's token count to `prompt_tokens` once it has one.
+    // prompt's token count to `prompt_tokens` once it has one. `mlx_chat_generate` also
+    // calls `reply_done` with both counts once the reply is complete, before it saves the
+    // chat to its prompt cache, and returns only after that save.
     fn mlx_generate(
         handle:        *mut MlxModelHandle,
         prompt:        *const c_char,
@@ -56,6 +60,7 @@ unsafe extern "C" {
         callback:      unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
         callback_ctx:  *mut c_void,
         prompt_tokens: *mut u32,
+        reply_done:    Option<unsafe extern "C" fn(i32, u32, *mut c_void)>,
     ) -> i32;
 
     fn mlx_chat_generate_vision(
@@ -159,17 +164,66 @@ pub fn set_kv_scheme(scheme: Option<&str>) -> anyhow::Result<()> {
 // Token callback — bridges from the Swift Task thread into a Rust channel
 // ---------------------------------------------------------------------------
 
+/// What the bridge sends back: text chunks, then, from `mlx_chat_generate`, the
+/// reply's counts once it is complete.
+enum Chunk {
+    Text(String),
+    Done { generated: i32, prompt_tokens: u32 },
+}
+
 struct TokenSender {
-    tx: mpsc::SyncSender<String>,
+    tx: mpsc::SyncSender<Chunk>,
+    /// Set by the receiving side to stop generation. Unlike dropping the
+    /// receiver, it leaves the channel open for the `Done` that follows.
+    stop: Arc<AtomicBool>,
+}
+
+impl TokenSender {
+    fn new(capacity: usize) -> (Box<Self>, mpsc::Receiver<Chunk>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let stop = Arc::new(AtomicBool::new(false));
+        (Box::new(TokenSender { tx, stop: Arc::clone(&stop) }), rx, stop)
+    }
 }
 
 unsafe extern "C" fn token_callback(token: *const c_char, ctx: *mut c_void) -> c_int {
     let sender = unsafe { &*(ctx as *const TokenSender) };
-    if token.is_null() {
+    if token.is_null() || sender.stop.load(Ordering::Relaxed) {
         return 0;
     }
     let s = unsafe { CStr::from_ptr(token) }.to_string_lossy().into_owned();
-    if sender.tx.send(s).is_err() { 0 } else { 1 }
+    if sender.tx.send(Chunk::Text(s)).is_err() { 0 } else { 1 }
+}
+
+unsafe extern "C" fn reply_done_callback(generated: i32, prompt_tokens: u32, ctx: *mut c_void) {
+    let sender = unsafe { &*(ctx as *const TokenSender) };
+    let _ = sender.tx.send(Chunk::Done { generated, prompt_tokens });
+}
+
+/// Hands each text chunk to `on_token` until the bridge reports the reply
+/// done, or until its thread ends without doing so. `on_token` returning false
+/// stops generation; the chunks still arriving are dropped. Returns the done
+/// counts, if any came.
+fn drain_chunks(
+    rx: &mpsc::Receiver<Chunk>,
+    stop: &AtomicBool,
+    on_token: &mut dyn FnMut(&str) -> bool,
+) -> Option<(i32, u32)> {
+    for chunk in rx {
+        match chunk {
+            Chunk::Text(text) => {
+                // A token can decode to no new text; such chunks carry nothing.
+                if text.is_empty() || stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if !on_token(&text) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            Chunk::Done { generated, prompt_tokens } => return Some((generated, prompt_tokens)),
+        }
+    }
+    None
 }
 
 /// Encode active tool specs as an OpenAI JSON array `CString` for the Swift
@@ -234,6 +288,10 @@ pub struct MlxSwiftEngine {
     pub kv_bytes_per_token: u64,
     /// True if the model was loaded as a VLM (supports vision input).
     pub is_vlm: bool,
+    /// The thread still saving the last chat to the bridge's prompt cache after
+    /// its reply ended. Every call into the bridge, and dropping the engine,
+    /// waits for it first.
+    pending_save: Mutex<Option<JoinHandle<(i32, u32)>>>,
 }
 
 // The handle is an opaque pointer managed by Swift ARC; it is never aliased.
@@ -291,7 +349,24 @@ impl MlxSwiftEngine {
             model_size_bytes,
             kv_bytes_per_token,
             is_vlm,
+            pending_save: Mutex::new(None),
         })
+    }
+
+    /// Waits until the bridge has saved the last chat, whose reply ended before
+    /// the save (see `pending_save`). The lock is held across the join, so a
+    /// second caller waits here too rather than finding nothing pending and
+    /// reaching the bridge mid-save.
+    fn wait_for_save(&self) {
+        let mut pending = self.pending_save.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(join) = pending.take() else { return };
+        match join.join() {
+            Ok((code, _)) if code < 0 => {
+                tracing::warn!(code, "the MLX bridge failed after a chat's reply ended");
+            }
+            Ok(_) => {}
+            Err(_) => tracing::warn!("the MLX thread saving a chat's cache panicked"),
+        }
     }
 
     /// Apply the model's chat template and generate in one FFI call, avoiding
@@ -304,6 +379,7 @@ impl MlxSwiftEngine {
         params: &GenerateParams,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
+        self.wait_for_save();
         let json: Vec<serde_json::Value> = messages
             .iter()
             .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
@@ -315,8 +391,7 @@ impl MlxSwiftEngine {
         // `applyChatTemplate(messages:tools:)`; null when tools are off.
         let c_tools = encode_tools(tools, tool_choice);
 
-        let (tx, rx) = mpsc::sync_channel::<String>(64);
-        let sender = Box::new(TokenSender { tx });
+        let (sender, rx, stop) = TokenSender::new(64);
 
         let handle_addr: usize = self.handle as usize;
         let sender_addr: usize = Box::into_raw(sender) as usize;
@@ -343,6 +418,7 @@ impl MlxSwiftEngine {
                     token_callback,
                     s as *mut c_void,
                     &mut prompt_tokens,
+                    Some(reply_done_callback),
                 )
             };
             drop(unsafe { Box::from_raw(s) });
@@ -350,15 +426,22 @@ impl MlxSwiftEngine {
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
-        for token in &rx {
-            if token.is_empty() { continue; }
-            if !on_token(&token) { break; }
-        }
+        let done = drain_chunks(&rx, &stop, on_token);
         drop(rx);
 
-        let (raw_result, prompt_tokens) = join
-            .join()
-            .map_err(|_| anyhow::anyhow!("MLX chat generation thread panicked"))?;
+        let (raw_result, prompt_tokens) = match done {
+            // The reply is complete while the bridge goes on to save the chat
+            // to its prompt cache: that is left to its thread, which the next
+            // call into the bridge waits for.
+            Some(counts) => {
+                *self.pending_save.lock().unwrap_or_else(|e| e.into_inner()) = Some(join);
+                counts
+            }
+            // No done signal: the bridge failed before the reply was complete.
+            None => join
+                .join()
+                .map_err(|_| anyhow::anyhow!("MLX chat generation thread panicked"))?,
+        };
 
         if raw_result < 0 {
             anyhow::bail!(
@@ -395,6 +478,7 @@ impl MlxSwiftEngine {
         params: &GenerateParams,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
+        self.wait_for_save();
         // No disk KV cache on MLX -- prefill would burn full decode then drop
         // the result. Return zeros so gRPC Prefill is a cheap no-op.
         if params.prefill_only {
@@ -409,8 +493,7 @@ impl MlxSwiftEngine {
         let c_prompt = CString::new(prompt)?;
 
         // Bounded channel: Swift callback thread → this thread.
-        let (tx, rx) = mpsc::sync_channel::<String>(64);
-        let sender = Box::new(TokenSender { tx });
+        let (sender, rx, stop) = TokenSender::new(64);
 
         // Transmit the two pointers as `usize` so the closure captures `Send + Copy`
         // values. We manually assert the safety: both pointers remain valid for the
@@ -449,17 +532,7 @@ impl MlxSwiftEngine {
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
-        for token in &rx {
-            // A token can decode to no new text; such chunks carry nothing.
-            if token.is_empty() {
-                continue;
-            }
-            if !on_token(&token) {
-                // Dropping rx causes the next send() to fail, making the callback
-                // return 0 and signalling Swift to stop generation.
-                break;
-            }
-        }
+        drain_chunks(&rx, &stop, on_token);
         drop(rx);
 
         let (raw_result, prompt_tokens) = join
@@ -490,6 +563,7 @@ impl MlxSwiftEngine {
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
         use crate::engine::ContentPart;
+        self.wait_for_save();
 
         // Build JSON messages (role + content text only — image goes via file path).
         let json: Vec<serde_json::Value> = messages
@@ -565,8 +639,7 @@ impl MlxSwiftEngine {
             }
         };
 
-        let (tx, rx) = mpsc::sync_channel::<String>(64);
-        let sender = Box::new(TokenSender { tx });
+        let (sender, rx, stop) = TokenSender::new(64);
 
         let handle_addr: usize = self.handle as usize;
         let sender_addr: usize = Box::into_raw(sender) as usize;
@@ -602,10 +675,7 @@ impl MlxSwiftEngine {
         });
 
         // Chunks only drive `on_token`; usage takes the bridge's sampled count.
-        for token in &rx {
-            if token.is_empty() { continue; }
-            if !on_token(&token) { break; }
-        }
+        drain_chunks(&rx, &stop, on_token);
         drop(rx);
 
         let (raw_result, prompt_tokens) = join
@@ -662,6 +732,7 @@ impl BackendModel for MlxSwiftEngine {
         tools: &[ToolSpec],
         tool_choice: &ToolChoice,
     ) -> anyhow::Result<String> {
+        self.wait_for_save();
         // Encode messages as JSON for the Swift bridge. swift-transformers'
         // applyChatTemplate(messages:tools:) takes [[String: String]] — the same
         // {role, content} shape the OpenAI/HF ecosystem uses everywhere.
@@ -709,6 +780,7 @@ impl BackendModel for MlxSwiftEngine {
     }
 
     fn embed(&self, text: &str) -> anyhow::Result<EmbedResult> {
+        self.wait_for_save();
         let c_text = CString::new(text)?;
         let handle_addr: usize = self.handle as usize;
 
@@ -766,6 +838,8 @@ impl BackendModel for MlxSwiftEngine {
 
 impl Drop for MlxSwiftEngine {
     fn drop(&mut self) {
+        // The bridge may still be saving the last chat with this handle.
+        self.wait_for_save();
         unsafe { mlx_model_free(self.handle) }
     }
 }
@@ -861,6 +935,112 @@ mod tests {
         );
         let raw = engine.generate("The capital of France is", &params, |_| true).expect("generates");
         assert!(raw.prompt_tokens >= 4, "a raw prompt counted {} tokens", raw.prompt_tokens);
+    }
+
+    /// The callbacks as the bridge drives them, on one thread: text, then the
+    /// reply's counts, which end the reply even after `on_token` stopped it.
+    #[test]
+    fn a_reply_ends_at_the_bridges_done_signal_even_when_stopped() {
+        let one = CString::new("one").unwrap();
+        let two = CString::new(" two").unwrap();
+
+        let (sender, rx, stop) = TokenSender::new(8);
+        let ctx = Box::into_raw(sender) as *mut c_void;
+        unsafe {
+            assert_eq!(token_callback(one.as_ptr(), ctx), 1);
+            assert_eq!(token_callback(two.as_ptr(), ctx), 1);
+            reply_done_callback(2, 17, ctx);
+        }
+        let mut seen = Vec::new();
+        let done = drain_chunks(&rx, &stop, &mut |t| {
+            seen.push(t.to_owned());
+            true
+        });
+        assert_eq!(done, Some((2, 17)));
+        assert_eq!(seen, ["one", " two"]);
+
+        // `on_token` stops at the first chunk: the second is dropped, the
+        // counts still come through, and the bridge's next callback is told
+        // to stop.
+        let (sender, rx, stop) = TokenSender::new(8);
+        let stopped = Box::into_raw(sender) as *mut c_void;
+        unsafe {
+            token_callback(one.as_ptr(), stopped);
+            token_callback(two.as_ptr(), stopped);
+            reply_done_callback(1, 9, stopped);
+        }
+        let mut seen = Vec::new();
+        let done = drain_chunks(&rx, &stop, &mut |t| {
+            seen.push(t.to_owned());
+            false
+        });
+        assert_eq!(done, Some((1, 9)));
+        assert_eq!(seen, ["one"]);
+        assert_eq!(unsafe { token_callback(one.as_ptr(), stopped) }, 0, "the bridge wasn't told to stop");
+
+        // A bridge that ends without the signal, as on an error, closes the
+        // channel instead.
+        let (sender, rx, stop) = TokenSender::new(8);
+        let failed = Box::into_raw(sender) as *mut c_void;
+        unsafe { token_callback(one.as_ptr(), failed) };
+        drop(unsafe { Box::from_raw(failed as *mut TokenSender) });
+        assert_eq!(drain_chunks(&rx, &stop, &mut |_| true), None);
+
+        drop(unsafe { Box::from_raw(ctx as *mut TokenSender) });
+        drop(unsafe { Box::from_raw(stopped as *mut TokenSender) });
+    }
+
+    /// A chat's reply returns before the bridge saves the chat to its prompt
+    /// cache, for 5,000 tokens of Llama 3.1 8B a 0.5 to 1.5 s write. The next
+    /// turn waits for that save and runs on the saved chat.
+    #[test]
+    #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
+    fn a_chat_reply_returns_before_its_cache_is_saved() {
+        let engine = test_model();
+        let params = GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() };
+        let mut messages = vec![("user".to_string(), "Name three colours.".to_string())];
+        let mut reply = String::new();
+        let first = engine
+            .generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |t| {
+                reply.push_str(t);
+                true
+            })
+            .expect("chat generates");
+        assert!(
+            first.completion_tokens > 0 && first.prompt_tokens > 0,
+            "{} tokens out, {} in",
+            first.completion_tokens,
+            first.prompt_tokens,
+        );
+        assert!(
+            engine.pending_save.lock().unwrap().is_some(),
+            "the reply waited for the bridge to save the chat"
+        );
+
+        messages.push(("assistant".to_string(), reply));
+        messages.push(("user".to_string(), "And one more?".to_string()));
+        let second = engine
+            .generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |_| true)
+            .expect("the next turn generates after the save");
+        assert!(
+            second.prompt_tokens > first.prompt_tokens,
+            "the second turn counted {} prompt tokens, the first {}",
+            second.prompt_tokens,
+            first.prompt_tokens,
+        );
+
+        // A reply stopped by its caller still returns its counts.
+        let long = GenerateParams { max_tokens: 64, ..params.clone() };
+        let stopped = engine
+            .generate_chat(&messages, &[], &ToolChoice::None, &long, &mut |_| false)
+            .expect("a stopped reply returns");
+        assert!(
+            (1..64).contains(&stopped.completion_tokens),
+            "a reply stopped at its first chunk reported {} tokens",
+            stopped.completion_tokens,
+        );
+        // Dropping the engine waits for the last save before freeing the model.
+        drop(engine);
     }
 
     #[test]
