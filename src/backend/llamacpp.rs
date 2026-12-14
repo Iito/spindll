@@ -980,8 +980,8 @@ mod tests {
         assert_eq!(discrete_gpu_memory(), None);
     }
 
-    /// Metal recommends keeping part of the RAM on the GPU: two-thirds on
-    /// Macs up to 36 GB, three-quarters above.
+    /// Metal recommends keeping part of the RAM on the GPU: 10.7 of 16 GB on
+    /// an M4, 17.8 of 24 GB on an M4 Pro.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_counts_its_gpu_against_metals_recommended_limit() {
