@@ -5,10 +5,11 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
-use llama_cpp_2::{LlamaStateSeqFlags, SeqState};
+use llama_cpp_2::LlamaStateSeqFlags;
 
-use super::kv_cache::{KvCache, load_state_from_disk, save_state_to_disk};
+use super::kv_cache::{DISK_MIN_TOKENS, DiskConversation, KvCache, load_state_from_disk, save_state_to_disk};
 use super::kv_ram_cache::{Found, KvRamCache};
+use super::seq_bytes::SeqBytes;
 use super::tools::{ToolChoice, ToolSpec};
 
 /// Sampling and generation parameters for a single inference request.
@@ -359,10 +360,16 @@ pub(crate) fn generate_streaming_live(
     let exact = exact.filter(|caches| caches.cacheable());
     let owner = exact.and_then(|caches| owner_of(caches.encryption_key));
     // Find a better start before saving what's held, since saving can evict
-    // it; the handle found keeps its state alive either way.
+    // it; the handle found keeps its state alive either way. A state read
+    // from disk is held in memory from here on for the same reason.
     let found = match exact {
         Some(caches) if keep + 1 < tokens.len() => {
-            find_ram_prefix(caches, owner.as_ref(), keep, &tokens, can_trim, n_ctx)
+            let ram = find_ram_prefix(caches, owner.as_ref(), keep, &tokens, can_trim, n_ctx)
+                .map(|(rc, found)| Saved::Ram(rc, found));
+            let beat = ram.as_ref().map_or(keep, Saved::score);
+            find_disk_prefix(caches, owner.as_ref(), beat, &tokens, can_trim, n_ctx)
+                .map(|(disk, found, state)| Saved::Disk(disk, found, state))
+                .or(ram)
         }
         _ => None,
     };
@@ -372,29 +379,32 @@ pub(crate) fn generate_streaming_live(
         save_conversation(ctx, caches, owner.as_ref(), held, can_trim);
     }
     let mut exact_hit = false;
-    if let Some((rc, found)) = found {
-        let mut restored = restore_seq0(ctx, &found.state);
+    if let Some(saved) = found {
+        let mut restored = restore_seq0(ctx, saved.state());
         // As for the live context above: a state whose start a sliding window
         // dropped can't be cut back to a prefix.
-        if restored && can_trim && found.score < found.tokens.len() && ctx.kv_cache_seq_pos_min(0) > 0 {
+        if restored && can_trim && saved.score() < saved.tokens().len() && ctx.kv_cache_seq_pos_min(0) > 0 {
             ctx.clear_kv_cache();
             restored = false;
         }
         // A conversation this request continues lives on in the context, and
         // is saved again when it goes; a state that can't be restored is no
         // use to anyone.
-        if !restored || found.prompt_len.is_some_and(|len| 2 * found.score >= len) {
-            rc.remove(&found.key);
+        if !restored || saved.prompt_len().is_some_and(|len| 2 * saved.score() >= len) {
+            saved.forget();
         }
         if restored {
             tracing::info!(
-                saved_tokens = found.tokens.len(),
-                keep = found.score,
-                "restored a saved state from the RAM cache"
+                saved_tokens = saved.tokens().len(),
+                keep = saved.score(),
+                tier = saved.tier(),
+                "restored a saved state"
             );
-            exact_hit = found.tokens.len() == tokens.len() && found.tokens.iter().zip(&tokens).all(|(a, b)| *a == b.0);
-            held.tokens = found.tokens.into_iter().map(llama_cpp_2::token::LlamaToken).collect();
-            keep = found.score;
+            let score = saved.score();
+            let saved_tokens = saved.into_tokens();
+            exact_hit = saved_tokens.len() == tokens.len() && saved_tokens.iter().zip(&tokens).all(|(a, b)| *a == b.0);
+            held.tokens = saved_tokens.into_iter().map(llama_cpp_2::token::LlamaToken).collect();
+            keep = score;
         } else {
             held.clear();
             keep = 0;
@@ -515,9 +525,9 @@ pub(crate) fn base_samplers(params: &GenerateParams) -> Vec<LlamaSampler> {
 /// into the RAM cache: found by `hash`, and within `scope` by
 /// [`find_ram_prefix`].
 fn snapshot_to_ram(ctx: &LlamaContext, rc: &KvRamCache, hash: &str, scope: &str, tokens: &[i32]) {
-    match ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
-        Ok(state) => rc.insert_in_scope(hash, scope, state, tokens),
-        Err(e) => tracing::warn!(error = %e, "kv ram cache: snapshot failed, skipping insert"),
+    match SeqBytes::capture(ctx, 0) {
+        Some(state) => rc.insert_in_scope(hash, scope, state, tokens),
+        None => tracing::warn!("kv ram cache: snapshot failed, skipping insert"),
     }
 }
 
@@ -529,7 +539,8 @@ pub(crate) fn owner_of(encryption_key: Option<&[u8; 32]>) -> Option<[u8; 32]> {
 
 /// Save what a context holds for sequence 0, `held`, to the RAM tier as a
 /// conversation `owner` can pick up again ([`find_ram_prefix`]): one this
-/// context is about to drop for another.
+/// context is about to drop for another. If the RAM tier pushes it out later,
+/// or can't hold it at all, the disk tier may keep it ([`find_disk_prefix`]).
 pub(crate) fn save_conversation(
     ctx: &LlamaContext,
     caches: &ExactCaches,
@@ -551,20 +562,28 @@ pub(crate) fn save_conversation(
     {
         return;
     }
-    // Counting the bytes copies nothing; a state the budget can't hold would
-    // be copied only to be dropped.
+    // The caller's key goes with the conversation, so that a copy on disk is
+    // sealed with it. A conversation this request's caller doesn't own has no
+    // key here, and isn't saved.
+    if owner_of(caches.encryption_key).as_ref() != owner {
+        return;
+    }
+    // Counting the bytes copies nothing; a state no tier would keep would be
+    // copied only to be dropped.
     let bytes = ctx.state_seq_get_size_ext(0, LlamaStateSeqFlags::empty());
-    if !rc.fits(bytes as u64) {
+    let kept = rc.fits(bytes as u64) || (rc.can_spill() && held.tokens.len() >= DISK_MIN_TOKENS);
+    if !kept {
         tracing::debug!(bytes, "kv ram cache: conversation larger than the budget, not saved");
         return;
     }
     let ids: Vec<i32> = held.tokens.iter().map(|t| t.0).collect();
-    match ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
-        Ok(state) => {
+    match SeqBytes::capture(ctx, 0) {
+        Some(state) => {
             tracing::debug!(tokens = ids.len(), "kv ram cache: saved a conversation");
-            rc.insert_conversation(&caches.scope(owner), state, &ids, held.prompt_len);
+            let key = caches.encryption_key.copied();
+            rc.insert_conversation(&caches.scope(owner), state, &ids, held.prompt_len, key);
         }
-        Err(e) => tracing::warn!(error = %e, "kv ram cache: snapshot failed, conversation not saved"),
+        None => tracing::warn!("kv ram cache: snapshot failed, conversation not saved"),
     }
 }
 
@@ -580,7 +599,7 @@ fn find_ram_prefix<'a>(
     tokens: &[llama_cpp_2::token::LlamaToken],
     can_trim: bool,
     n_ctx: u32,
-) -> Option<(&'a KvRamCache, Found<SeqState>)> {
+) -> Option<(&'a KvRamCache, Found<SeqBytes>)> {
     let rc = caches.ram?;
     let ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
     let floor = keep + MIN_PREFIX_REUSE;
@@ -597,19 +616,113 @@ fn find_ram_prefix<'a>(
     Some((rc, found))
 }
 
-/// Restore a RAM snapshot into sequence 0. `state_seq_set` gives llama.cpp the
-/// buffer length, so a snapshot that does not fit this context is refused
-/// instead of being read past its end. A refused restore counts as a miss, and
-/// the KV cache is cleared so the prefill that follows starts clean.
-fn restore_seq0(ctx: &mut LlamaContext, state: &SeqState) -> bool {
-    match ctx.state_seq_set(state, 0) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(error = %e, "kv ram cache: restore refused; falling back to prefill");
-            ctx.clear_kv_cache();
-            false
+/// How many more tokens than the best start already found a conversation on
+/// disk must let a request keep, since reading its file costs more than
+/// copying a state in memory.
+const DISK_MIN_GAIN: usize = 64;
+
+/// The conversation on disk, among those `owner` saved for this model, that
+/// lets `tokens` keep the longest prefix ([`reuse_len`]), read back. Only for
+/// a prompt of [`DISK_MIN_TOKENS`] or more, and only one that keeps at least
+/// [`DISK_MIN_GAIN`] tokens more than `beat`, the best start found so far, at
+/// least half of what the file holds, and that fits a context of `n_ctx`.
+fn find_disk_prefix<'a>(
+    caches: &ExactCaches<'a>,
+    owner: Option<&[u8; 32]>,
+    beat: usize,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+    can_trim: bool,
+    n_ctx: u32,
+) -> Option<(&'a KvCache, DiskConversation, SeqBytes)> {
+    let disk = caches.disk?;
+    if tokens.len() < DISK_MIN_TOKENS {
+        return None;
+    }
+    let ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+    let floor = beat + DISK_MIN_GAIN;
+    let found = disk.lookup_conversation(&caches.scope(owner), caches.encryption_key, floor, |saved| {
+        let reuse = reuse_len(saved, &ids, can_trim);
+        if saved.len() > n_ctx as usize || reuse < floor || (reuse - beat) * 2 < saved.len() {
+            0
+        } else {
+            reuse
+        }
+    })?;
+    let state = disk.load_conversation(&found, caches.encryption_key)?;
+    Some((disk, found, state))
+}
+
+/// A saved state a request can start from, from either tier.
+enum Saved<'a> {
+    Ram(&'a KvRamCache, Found<SeqBytes>),
+    Disk(&'a KvCache, DiskConversation, SeqBytes),
+}
+
+impl Saved<'_> {
+    fn state(&self) -> &SeqBytes {
+        match self {
+            Saved::Ram(_, found) => &found.state,
+            Saved::Disk(_, _, state) => state,
         }
     }
+
+    fn tokens(&self) -> &[i32] {
+        match self {
+            Saved::Ram(_, found) => &found.tokens,
+            Saved::Disk(_, found, _) => &found.tokens,
+        }
+    }
+
+    /// How many of the request's tokens it keeps.
+    fn score(&self) -> usize {
+        match self {
+            Saved::Ram(_, found) => found.score,
+            Saved::Disk(_, found, _) => found.score,
+        }
+    }
+
+    /// For a saved conversation, how many of its tokens were its last prompt.
+    fn prompt_len(&self) -> Option<usize> {
+        match self {
+            Saved::Ram(_, found) => found.prompt_len,
+            Saved::Disk(_, found, _) => Some(found.prompt_len),
+        }
+    }
+
+    /// Drop it from its tier.
+    fn forget(&self) {
+        match self {
+            Saved::Ram(rc, found) => rc.remove(&found.key),
+            Saved::Disk(disk, found, _) => disk.remove_conversation(&found.key),
+        }
+    }
+
+    fn tier(&self) -> &'static str {
+        match self {
+            Saved::Ram(..) => "memory",
+            Saved::Disk(..) => "disk",
+        }
+    }
+
+    fn into_tokens(self) -> Vec<i32> {
+        match self {
+            Saved::Ram(_, found) => found.tokens,
+            Saved::Disk(_, found, _) => found.tokens,
+        }
+    }
+}
+
+/// Restore a saved snapshot into sequence 0. llama.cpp gets the buffer length,
+/// so a snapshot that does not fit this context is refused instead of being
+/// read past its end. A refused restore counts as a miss, and the KV cache is
+/// cleared so the prefill that follows starts clean.
+fn restore_seq0(ctx: &mut LlamaContext, state: &SeqBytes) -> bool {
+    if state.restore(ctx, 0) {
+        return true;
+    }
+    tracing::warn!("kv cache: restore refused; falling back to prefill");
+    ctx.clear_kv_cache();
+    false
 }
 
 /// The KV caches, an in-memory tier and a disk tier, each optional, and what
@@ -1027,6 +1140,62 @@ mod kv_restore_tests {
 
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn a_conversation_pushed_to_disk_picks_up_where_it_left_off() {
+        use crate::engine::kv_cache::spill_into;
+        use std::sync::Arc;
+
+        let model = small_model();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(KvCache::with_dir(dir.path().to_path_buf(), 1 << 30));
+        // Room for one of these conversations in memory: setting a second one
+        // aside pushes the first to disk.
+        let mut ram = KvRamCache::new(10 * 1_048_576);
+        ram.set_spill(spill_into(&disk));
+        let caches = ExactCaches { disk: Some(&disk), ram: Some(&ram), model_name: "m", model_digest: "d", encryption_key: None };
+        let params = GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() };
+        let chat = |n: usize| format!("Chat {n}. {}", "The history of computing is a story of layers. ".repeat(60));
+        assert!(tokenize_prompt(&model, &chat(1)).len() >= DISK_MIN_TOKENS, "chat 1 must be long enough for the disk");
+
+        let mut ctx = context(&model, 2048);
+        let mut held = Held::default();
+        let mut reply = String::new();
+        generate_streaming_live(&model, &mut ctx, &mut held, true, &chat(1), &params, Some(&caches), |p| {
+            reply.push_str(p);
+            true
+        })
+        .unwrap();
+        for n in [2, 3] {
+            generate_streaming_live(&model, &mut ctx, &mut held, true, &chat(n), &params, Some(&caches), |_| true)
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while disk.stats().0 == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(disk.stats().0, 1, "chat 1 went to disk");
+
+        let again = format!("{}{reply} And then?", chat(1));
+        let mut warm = String::new();
+        let result = generate_streaming_live(&model, &mut ctx, &mut held, true, &again, &params, Some(&caches), |p| {
+            warm.push_str(p);
+            true
+        })
+        .unwrap();
+        let shared = tokenize_prompt(&model, &chat(1)).len() as u32;
+        assert!(result.cached_tokens >= shared, "reused {} of chat 1's {shared} tokens", result.cached_tokens);
+
+        let mut fresh_ctx = context(&model, 2048);
+        let mut cold = String::new();
+        generate_streaming(&model, &mut fresh_ctx, &again, &params, |p| {
+            cold.push_str(p);
+            true
+        })
+        .unwrap();
+        assert_eq!(warm, cold, "a state read back from disk must generate what a prefill does");
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
     fn snapshot_that_cannot_fit_is_refused_and_the_context_stays_usable() {
         let model = small_model();
         let long = "The quick brown fox jumps over the lazy dog. ".repeat(30);
@@ -1035,7 +1204,7 @@ mod kv_restore_tests {
 
         let mut big = context(&model, 1024);
         encode_prompt(&model, &mut big, &tokens).unwrap();
-        let snapshot = big.state_seq_get(0, LlamaStateSeqFlags::empty()).unwrap();
+        let snapshot = SeqBytes::capture(&big, 0).unwrap();
 
         let mut small = context(&model, 256);
         assert!(!restore_seq0(&mut small, &snapshot), "a snapshot that cannot fit must be refused");
