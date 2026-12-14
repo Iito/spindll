@@ -7,9 +7,8 @@
 //! On Apple Silicon the GPU shares system RAM, which the RAM budget in
 //! [`super::budget`] covers. A discrete GPU has its own memory, and llama.cpp
 //! doesn't refuse a model that doesn't fit in it: the load fails without a
-//! reason, or on Windows the driver spills the model into system RAM. On an
-//! RTX 3080 (10 GB), gemma2:9b loaded next to llama3.1:8b ran at 6.2 tokens/s,
-//! against 90 alone.
+//! reason, or on Windows the driver spills the model into system RAM, where
+//! it runs several times slower.
 
 /// Kept free on the GPU on top of what other programs use: llama.cpp and the
 /// GPU's math libraries allocate some buffers only once a request runs.
