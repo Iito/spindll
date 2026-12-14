@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 #[cfg(not(target_os = "ios"))]
 use sysinfo::System;
 
@@ -53,6 +56,80 @@ impl MemoryBudget {
     /// Check if a model of the given size can be loaded within budget.
     pub fn can_fit(&self, model_size: u64) -> bool {
         model_size <= self.budget
+    }
+}
+
+/// The room the memory budget leaves for contexts that requests open beside
+/// their model's own. The budget counts one context with each model; a
+/// request that finds its model's one busy gets another only while this room
+/// covers it, and otherwise waits for a context to come free. Before, every
+/// request that overlapped another opened a context: four 4,096-token chats
+/// at once took a 16 GB Mac 1 GB into swap.
+pub struct ContextRoom {
+    room: Mutex<Room>,
+    freed: Condvar,
+}
+
+/// What [`ContextRoom`] guards.
+pub struct Room {
+    /// The budget less what the loaded models take.
+    spare: u64,
+    /// What the contexts open beside their models take now.
+    taken: u64,
+}
+
+/// How long a waiting request sleeps before it looks again, should a wake-up
+/// never come (a request that panicked holding its model's context).
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
+impl Room {
+    /// Takes `bytes` for a context, if the room covers them.
+    pub fn take(&mut self, bytes: u64) -> bool {
+        let fits = self.taken.saturating_add(bytes) <= self.spare;
+        if fits {
+            self.taken += bytes;
+        }
+        fits
+    }
+}
+
+impl ContextRoom {
+    pub fn new(spare: u64) -> Self {
+        Self { room: Mutex::new(Room { spare, taken: 0 }), freed: Condvar::new() }
+    }
+
+    /// Sets the room left after the loaded models, when one loads or goes.
+    pub fn set_spare(&self, spare: u64) {
+        self.lock().spare = spare;
+        self.freed.notify_all();
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Room> {
+        self.room.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits, with the room unlocked, until a context comes free.
+    pub fn wait<'a>(&self, room: MutexGuard<'a, Room>) -> MutexGuard<'a, Room> {
+        match self.freed.wait_timeout(room, LOOK_AGAIN) {
+            Ok((room, _)) => room,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
+
+    /// Gives back what a context beside its model took.
+    pub fn give_back(&self, bytes: u64) {
+        let mut room = self.lock();
+        room.taken = room.taken.saturating_sub(bytes);
+        drop(room);
+        self.freed.notify_all();
+    }
+
+    /// Wakes the waiting requests: a model's own context came free. It takes
+    /// the lock first, so a request that has just found that context busy,
+    /// and holds the lock until it waits, can't miss this.
+    pub fn came_free(&self) {
+        drop(self.lock());
+        self.freed.notify_all();
     }
 }
 
@@ -454,5 +531,46 @@ mod tests {
         // load_budget should be min(8GB, available_ram) - scheduler_overhead
         let expected = std::cmp::min(m.budget, m.available_ram).saturating_sub(scheduler_overhead);
         assert_eq!(load_budget, expected, "explicit budget must be clamped then scheduler-offset applied");
+    }
+
+    #[test]
+    fn the_room_covers_contexts_up_to_its_spare_bytes() {
+        let room = ContextRoom::new(250);
+        assert!(room.lock().take(100));
+        assert!(room.lock().take(100));
+        assert!(!room.lock().take(100), "a third context would pass the spare 250 bytes");
+        room.give_back(100);
+        assert!(room.lock().take(100));
+    }
+
+    #[test]
+    fn a_model_loading_shrinks_the_room_for_the_next_context() {
+        let room = ContextRoom::new(300);
+        assert!(room.lock().take(100));
+        room.set_spare(150);
+        assert!(!room.lock().take(100));
+        room.set_spare(200);
+        assert!(room.lock().take(100));
+    }
+
+    #[test]
+    fn a_waiting_request_wakes_when_a_context_is_given_back() {
+        let room = std::sync::Arc::new(ContextRoom::new(100));
+        assert!(room.lock().take(100));
+        let giver = {
+            let room = room.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                room.give_back(100);
+            })
+        };
+        let started = std::time::Instant::now();
+        let mut held = room.lock();
+        while !held.take(100) {
+            held = room.wait(held);
+        }
+        drop(held);
+        giver.join().unwrap();
+        assert!(started.elapsed() < LOOK_AGAIN, "woken by the give-back, not by the timeout");
     }
 }
