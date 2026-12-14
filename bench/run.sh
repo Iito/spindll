@@ -829,7 +829,7 @@ parse_args() {
         esac
     done
     [[ -n "$MODEL" ]] || die "--model is required (try --help)"
-    if ! [[ "$PAIRS" =~ ^[0-9]+$ ]] || ((PAIRS < 6)); then
+    if [[ "$MODE" == "before-after" ]] && { ! [[ "$PAIRS" =~ ^[0-9]+$ ]] || ((PAIRS < 6)); }; then
         die "--pairs must be 6 or more: the gate compares the first half of the pairs with the second"
     fi
 
