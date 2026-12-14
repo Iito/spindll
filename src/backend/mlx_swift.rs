@@ -991,7 +991,7 @@ mod tests {
     }
 
     /// A chat's reply returns before the bridge saves the chat to its prompt
-    /// cache, for 5,000 tokens of Llama 3.1 8B a 1.1 to 1.8 s write. The next
+    /// cache, for 5,000 tokens of Llama 3.1 8B a 0.5 to 1.5 s write. The next
     /// turn waits for that save and runs on the saved chat.
     #[test]
     #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
