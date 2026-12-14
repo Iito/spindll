@@ -195,7 +195,7 @@ impl GpuBudget {
     }
 }
 
-/// What a load asks of the discrete GPU.
+/// What a load asks of the GPU.
 struct GpuAsk {
     shape: GpuShape,
     /// The model's priority: it evicts no model of a higher one.
@@ -224,7 +224,7 @@ impl GpuAsk {
     }
 }
 
-/// Where a load puts a model on the discrete GPU.
+/// Where a load puts a model on the GPU.
 struct GpuPlace {
     /// Its layers there; the rest run on the CPU.
     layers: u32,
