@@ -13,9 +13,10 @@ use llama_cpp_2::model::LlamaModel;
 use std::num::NonZeroU32;
 use tokio::task::JoinHandle;
 
-use crate::backend::llamacpp::LlamaCppModel;
+use crate::backend::llamacpp::{GpuMemory, LlamaCppModel};
 use crate::backend::{BackendLoadParams, BackendModel, InferenceBackend};
 use crate::model_store::registry::ModelFormat;
+use crate::scheduler::gpu_budget::{self, gigabytes};
 
 use super::batch::{BatchEvent, BatchRequest, BatchScheduler};
 use super::kv_cache::KvCache;
@@ -71,6 +72,10 @@ pub struct LoadedModel {
     pub size_bytes: u64,
     /// Memory used by the batch scheduler's GGUF model copy (0 if no scheduler).
     pub scheduler_size_bytes: u64,
+    /// What the model takes on a discrete GPU, the batch scheduler's copy
+    /// included: weights, KV cache and compute buffers. 0 when it doesn't
+    /// run on one.
+    pub gpu_bytes: u64,
     /// Timestamp of the last inference request (used for LRU eviction).
     pub last_used: RwLock<Instant>,
     /// Number of layers offloaded to GPU.
@@ -106,6 +111,26 @@ struct PendingReload {
     mmproj_path: Option<PathBuf>,
 }
 
+/// A discrete GPU's memory, which the manager keeps its models within. Its
+/// models get evicted from it, least recently used first, before a load that
+/// wouldn't fit, and a model that can't fit an empty GPU isn't loaded.
+struct GpuBudget {
+    /// Reads the GPUs' memory now: [`crate::backend::llamacpp::discrete_gpu_memory`],
+    /// or a fake GPU in tests.
+    probe: Box<dyn Fn() -> GpuMemory + Send + Sync>,
+    /// What other programs held on the GPUs when the manager last had no
+    /// model there.
+    others: Mutex<u64>,
+    /// One load at a time, so two loads can't count on the same free memory.
+    loading: Mutex<()>,
+}
+
+impl GpuBudget {
+    fn new(probe: Box<dyn Fn() -> GpuMemory + Send + Sync>) -> Self {
+        Self { probe, others: Mutex::new(0), loading: Mutex::new(()) }
+    }
+}
+
 /// Multi-model manager with LRU memory budgeting.
 ///
 /// Load by name, run inference, evict when tight.
@@ -134,6 +159,8 @@ pub struct ModelManager {
     /// The batch schedulers' threads, joined when the manager drops (see its
     /// `Drop`).
     batch_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The discrete GPU's budget, `None` without one (Apple Silicon included).
+    gpu: Option<GpuBudget>,
 }
 
 fn scheduler_weight_bytes(format: &ModelFormat, model_weight: u64, batch_slots: usize) -> u64 {
@@ -213,6 +240,11 @@ impl ModelManager {
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
+            gpu: crate::backend::llamacpp::discrete_gpu_memory().map(|_| {
+                GpuBudget::new(Box::new(|| {
+                    crate::backend::llamacpp::discrete_gpu_memory().unwrap_or_default()
+                }))
+            }),
         })
     }
 
@@ -236,7 +268,15 @@ impl ModelManager {
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
+            gpu: None,
         }
+    }
+
+    /// Give the manager a fake discrete GPU, read through `probe`.
+    #[cfg(test)]
+    fn with_gpu(mut self, probe: impl Fn() -> GpuMemory + Send + Sync + 'static) -> Self {
+        self.gpu = Some(GpuBudget::new(Box::new(probe)));
+        self
     }
 
     /// Wrap into `Arc<Self>` with a `Weak` self-ref for idle-reload watchers.
@@ -323,24 +363,133 @@ impl ModelManager {
             };
 
             tracing::warn!(model = %victim, "evicting model under VRAM pressure");
-            let evicted = self.models.write().unwrap().remove(&victim);
-            if let Some(model) = evicted {
-                if let Some(cache) = &self.ram_cache {
-                    cache.warm(&victim, &model.file_path);
-                }
-                if let Some(d) = model.idle_reload {
-                    pending.push(PendingReload {
-                        name: victim.clone(),
-                        path: model.file_path.clone(),
-                        digest: model.digest.clone(),
-                        gpu_layers: model.requested_gpu_layers,
-                        priority: model.priority,
-                        idle_reload: d,
-                        #[cfg(feature = "vision")]
-                        mmproj_path: model.mmproj_path.clone(),
-                    });
-                }
+            pending.extend(self.evict(&victim));
+        }
+    }
+
+    /// Unload `victim` to make room. Its file goes to the RAM cache when
+    /// there is one. Returns its reload spec if it has `idle_reload` set.
+    fn evict(&self, victim: &str) -> Option<PendingReload> {
+        let model = self.models.write().unwrap().remove(victim)?;
+        if let Some(cache) = &self.ram_cache {
+            cache.warm(victim, &model.file_path);
+        }
+        model.idle_reload.map(|d| PendingReload {
+            name: victim.to_string(),
+            path: model.file_path.clone(),
+            digest: model.digest.clone(),
+            gpu_layers: model.requested_gpu_layers,
+            priority: model.priority,
+            idle_reload: d,
+            #[cfg(feature = "vision")]
+            mmproj_path: model.mmproj_path.clone(),
+        })
+    }
+
+    /// Wait, up to 10 s, for an evicted model's batch scheduler to end and
+    /// free its copy of the model. It ends once its request channel closes
+    /// and the requests it is running finish.
+    fn join_scheduler(&self, name: &str) {
+        let thread_name = format!("batch-{name}");
+        let handle = {
+            let mut threads = self.batch_threads.lock().unwrap();
+            threads
+                .iter()
+                .position(|t| t.thread().name() == Some(thread_name.as_str()))
+                .map(|i| threads.swap_remove(i))
+        };
+        let Some(handle) = handle else { return };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            tracing::warn!(model = name, "an evicted model's batch scheduler is still running a request");
+            self.batch_threads.lock().unwrap().push(handle);
+        }
+    }
+
+    /// Make room on the discrete GPU for a model that needs `needed` bytes
+    /// there: evict models from it, by priority and least recently used
+    /// first, until it fits next to the rest. Fails before evicting anything
+    /// when it can't fit an empty GPU, and after evicting every model from it
+    /// when other programs hold too much of the rest. Evicted models' reload
+    /// specs go to `pending` either way. Returns the bytes left for the model.
+    fn make_room_on_gpu(
+        &self,
+        gpu: &GpuBudget,
+        name: &str,
+        needed: u64,
+        n_ctx: u32,
+        pending: &mut Vec<PendingReload>,
+    ) -> anyhow::Result<u64> {
+        let on_gpu = |models: &HashMap<String, LoadedModel>| -> Vec<(String, u64, EvictionPriority, Instant)> {
+            models
+                .iter()
+                .filter(|(_, m)| m.gpu_bytes > 0)
+                .map(|(n, m)| (n.clone(), m.gpu_bytes, m.priority, *m.last_used.read().unwrap()))
+                .collect()
+        };
+        let advice = "Put fewer of its layers on the GPU (gpu_layers, or --gpu-layers) or give it a smaller context.";
+
+        let mem = (gpu.probe)();
+        let others = {
+            let mut others = gpu.others.lock().unwrap();
+            // With none of its models there, all of the GPU's used memory is
+            // other programs'.
+            if on_gpu(&self.models.read().unwrap()).is_empty() {
+                *others = mem.total.saturating_sub(mem.free);
             }
+            *others
+        };
+        let room = mem.total.saturating_sub(others).saturating_sub(gpu_budget::MARGIN);
+        if needed > room {
+            anyhow::bail!(
+                "{name} needs about {} of GPU memory with a {n_ctx}-token context, more than the {} the GPU has for models ({} in all, {} of it used by other programs). {advice}",
+                gigabytes(needed),
+                gigabytes(room),
+                gigabytes(mem.total),
+                gigabytes(others),
+            );
+        }
+
+        let residents = on_gpu(&self.models.read().unwrap());
+        let victims: Vec<String> = gpu_evictions(
+            room,
+            needed,
+            residents.iter().map(|(n, b, p, t)| (n.as_str(), *b, *p, *t)),
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for victim in victims {
+            tracing::warn!(model = %victim, loading = name, "evicting model to make room on the GPU");
+            pending.extend(self.evict(&victim));
+            self.join_scheduler(&victim);
+        }
+
+        // Other programs may have taken more of the GPU since it was measured.
+        loop {
+            let free = (gpu.probe)().free;
+            if needed <= free {
+                let used: u64 = on_gpu(&self.models.read().unwrap()).iter().map(|r| r.1).sum();
+                return Ok(room.saturating_sub(used).min(free));
+            }
+            let residents = on_gpu(&self.models.read().unwrap());
+            let victim = pick_evict_victim(residents.iter().map(|(n, _, p, t)| (n.as_str(), *p, *t)))
+                .map(str::to_string);
+            let Some(victim) = victim else {
+                anyhow::bail!(
+                    "{name} needs about {} of GPU memory, and the GPU has {} free with no other model of spindll's on it. Other programs use the rest. {advice}",
+                    gigabytes(needed),
+                    gigabytes(free),
+                );
+            };
+            tracing::warn!(model = %victim, loading = name, free, "evicting model: other programs hold more of the GPU");
+            pending.extend(self.evict(&victim));
+            self.join_scheduler(&victim);
         }
     }
 
@@ -414,6 +563,12 @@ impl ModelManager {
         opts: LoadOptions,
     ) -> anyhow::Result<()> {
         self.cancel_watcher(name);
+        // On a discrete GPU, one load at a time: two would both count on the
+        // same free memory.
+        let _one_load = self
+            .gpu
+            .as_ref()
+            .map(|g| g.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let LoadOptions {
             gpu_layers,
             digest,
@@ -440,22 +595,48 @@ impl ModelManager {
             std::fs::metadata(path)?.len()
         };
         let planned_scheduler_bytes = scheduler_weight_bytes(&format, file_size, self.batch_slots);
-        let pending_reloads = self.evict_for(
+        let mut pending_reloads = self.evict_for(
             planned_load_weight_bytes(file_size, planned_scheduler_bytes),
         )?;
+
+        let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
+
+        // A model with layers on a discrete GPU needs room there too, the
+        // batch scheduler's copy of it included.
+        #[cfg(feature = "vision")]
+        let mmproj = mmproj_path.as_deref();
+        #[cfg(not(feature = "vision"))]
+        let mmproj: Option<&Path> = None;
+        let gpu_copies = if planned_scheduler_bytes > 0 { 2 } else { 1 };
+        let gpu_shape = match &self.gpu {
+            Some(_) if layers > 0 => backend.gpu_shape(path, mmproj),
+            _ => None,
+        };
+        let gpu_room = match (&self.gpu, gpu_shape) {
+            (Some(gpu), Some(shape)) => {
+                let n_ctx = shape.context(self.default_n_ctx);
+                let needed = shape.bytes(n_ctx, layers).saturating_mul(gpu_copies);
+                Some(self.make_room_on_gpu(gpu, name, needed, n_ctx, &mut pending_reloads))
+            }
+            _ => None,
+        };
 
         for spec in pending_reloads {
             self.arm_reload_watcher(spec);
         }
+        let gpu_room = gpu_room.transpose()?;
 
         // Snapshot live availability BEFORE the load so the backend can
         // budget-resolve n_ctx against memory not yet consumed by weights.
         // Once weights are mmap'd / uploaded to Metal, available memory drops,
         // so the snapshot has to happen here, not inside the backend.
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
-        let load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
-
-        let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
+        let mut load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
+        if let (Some(shape), Some(room)) = (gpu_shape, gpu_room) {
+            // An auto-sized context fills what is left of the GPU, not of RAM.
+            let for_one = (room / gpu_copies).saturating_sub(shape.logits_bytes());
+            load_budget = load_budget.min(for_one.max(1));
+        }
 
         let load_params = BackendLoadParams {
             n_ctx: self.default_n_ctx,
@@ -533,6 +714,12 @@ impl ModelManager {
         };
 
         let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
+        let gpu_bytes = gpu_shape.map_or(0, |shape| {
+            shape.bytes(n_ctx, layers) * if batch_tx.is_some() { 2 } else { 1 }
+        });
+        if gpu_bytes > 0 {
+            tracing::info!(name, n_ctx, gpu_mib = gpu_bytes >> 20, "model counted against the GPU's memory");
+        }
         let loaded = LoadedModel {
             model,
             file_path: path.to_path_buf(),
@@ -540,6 +727,7 @@ impl ModelManager {
             n_ctx_train,
             size_bytes,
             scheduler_size_bytes,
+            gpu_bytes,
             last_used: RwLock::new(Instant::now()),
             gpu_layers: layers,
             requested_gpu_layers: gpu_layers,
@@ -1115,6 +1303,28 @@ where
         .into_iter()
         .min_by_key(|(_, p, t)| (p.evict_order(), *t))
         .map(|(name, _, _)| name)
+}
+
+/// Which models leave the GPU, in eviction order, for `needed` more bytes to
+/// fit in `room` next to the rest. Each resident is (name, bytes on the GPU,
+/// priority, last used).
+fn gpu_evictions<'a>(
+    room: u64,
+    needed: u64,
+    residents: impl IntoIterator<Item = (&'a str, u64, EvictionPriority, Instant)>,
+) -> Vec<&'a str> {
+    let mut left: Vec<_> = residents.into_iter().collect();
+    let mut used: u64 = left.iter().map(|r| r.1).sum();
+    let mut out = Vec::new();
+    while used.saturating_add(needed) > room {
+        let Some(victim) = pick_evict_victim(left.iter().map(|r| (r.0, r.2, r.3))) else {
+            break;
+        };
+        let i = left.iter().position(|r| r.0 == victim).expect("the victim is a resident");
+        used -= left.swap_remove(i).1;
+        out.push(victim);
+    }
+    out
 }
 
 /// Sleep idle_reload, recheck idle + active_requests + headroom, reload if safe.
@@ -2307,3 +2517,267 @@ mod prefix_reuse_tests {
     }
 }
 
+#[cfg(test)]
+mod gpu_budget_tests {
+    use super::*;
+    use crate::scheduler::gpu_budget::GpuShape;
+    use crate::engine::streaming::GenerateResult;
+    use std::sync::atomic::AtomicU64;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A GPU of `total` bytes. Models loaded on it hold their weights there,
+    /// and `others` stands for other programs.
+    #[derive(Clone)]
+    struct FakeGpu {
+        total: u64,
+        used: Arc<AtomicU64>,
+        others: Arc<AtomicU64>,
+    }
+
+    impl FakeGpu {
+        fn new(total: u64, others: u64) -> Self {
+            Self { total, used: Arc::default(), others: Arc::new(AtomicU64::new(others)) }
+        }
+
+        fn probe(&self) -> impl Fn() -> GpuMemory + Send + Sync + 'static {
+            let gpu = self.clone();
+            move || {
+                let used = gpu.used.load(Ordering::SeqCst) + gpu.others.load(Ordering::SeqCst);
+                GpuMemory { total: gpu.total, free: gpu.total.saturating_sub(used) }
+            }
+        }
+    }
+
+    /// Loads models onto the fake GPU. A model's weights are set by its file
+    /// name, so the tests need no big files.
+    struct GpuBackend {
+        gpu: FakeGpu,
+        weights: HashMap<&'static str, u64>,
+        budgets: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl GpuBackend {
+        fn weights_of(&self, path: &Path) -> u64 {
+            let file = path.file_name().unwrap().to_str().unwrap();
+            self.weights[file]
+        }
+    }
+
+    impl InferenceBackend for GpuBackend {
+        fn load_model(
+            &self,
+            path: &Path,
+            params: BackendLoadParams,
+        ) -> anyhow::Result<Box<dyn BackendModel>> {
+            self.budgets.lock().unwrap().push(params.memory_budget);
+            let weights = if params.n_gpu_layers == Some(0) { 0 } else { self.weights_of(path) };
+            self.gpu.used.fetch_add(weights, Ordering::SeqCst);
+            Ok(Box::new(GpuModel { weights, used: self.gpu.used.clone() }))
+        }
+        fn name(&self) -> &str { "llamacpp" }
+        fn gpu_shape(&self, path: &Path, _mmproj_path: Option<&Path>) -> Option<GpuShape> {
+            Some(GpuShape { weights: self.weights_of(path), n_layer: 10, kv_bytes_per_token: 0, n_vocab: 0, n_ctx_train: 4096 })
+        }
+    }
+
+    struct GpuModel {
+        weights: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    impl Drop for GpuModel {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.weights, Ordering::SeqCst);
+        }
+    }
+
+    impl BackendModel for GpuModel {
+        fn generate(
+            &self,
+            _prompt: &str,
+            _params: &GenerateParams,
+            _on_token: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<GenerateResult> {
+            Ok(GenerateResult::default())
+        }
+        fn apply_chat_template(
+            &self,
+            _messages: &[(String, String)],
+            _tools: &[ToolSpec],
+            _tool_choice: &ToolChoice,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn n_ctx(&self) -> u32 { 2048 }
+        fn size_bytes(&self) -> u64 { self.weights }
+        fn kv_bytes_per_token(&self) -> u64 { 0 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    // A 2 GB GPU with 256 MB in use by other programs leaves 1280 MB for
+    // models, after the 512 MB margin. At the default 2048-token context each
+    // model also takes 16 MB of compute buffers.
+    const A: u64 = 700 * MIB; // 716 on the GPU
+    const B: u64 = 600 * MIB; // 616
+    const C: u64 = 400 * MIB; // 416
+    const BIG: u64 = 1300 * MIB; // 1316
+
+    struct Setup {
+        mgr: ModelManager,
+        gpu: FakeGpu,
+        budgets: Arc<Mutex<Vec<u64>>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let gpu = FakeGpu::new(2048 * MIB, 256 * MIB);
+            let budgets = Arc::new(Mutex::new(Vec::new()));
+            let weights = HashMap::from([("a.gguf", A), ("b.gguf", B), ("c.gguf", C), ("big.gguf", BIG)]);
+            let backend = GpuBackend { gpu: gpu.clone(), weights, budgets: budgets.clone() };
+            let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0).with_gpu(gpu.probe());
+            // Every layer on the GPU, as on a CUDA or Vulkan build.
+            mgr.default_gpu_layers = 999;
+            Self { mgr, gpu, budgets, dir: tempfile::tempdir().unwrap() }
+        }
+
+        fn load(&self, name: &str) -> anyhow::Result<()> {
+            self.load_with(name, LoadOptions::default())
+        }
+
+        fn load_with(&self, name: &str, opts: LoadOptions) -> anyhow::Result<()> {
+            let path = self.dir.path().join(format!("{name}.gguf"));
+            std::fs::write(&path, b"GGUF").unwrap();
+            self.mgr.load_model_with_options(name, &path, opts)
+        }
+
+        fn loaded(&self) -> Vec<String> {
+            let mut names: Vec<String> = self.mgr.models.read().unwrap().keys().cloned().collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_next_to_another_evicts_it() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        s.load("b").unwrap();
+        assert_eq!(s.loaded(), ["b"]);
+    }
+
+    #[test]
+    fn models_that_fit_together_both_stay() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        s.load("c").unwrap();
+        assert_eq!(s.loaded(), ["a", "c"]);
+        assert_eq!(s.mgr.models.read().unwrap()["a"].gpu_bytes, 716 * MIB);
+    }
+
+    #[test]
+    fn a_model_too_big_for_the_empty_gpu_fails_and_evicts_nothing() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        let err = s.load("big").unwrap_err().to_string();
+        assert!(err.contains("big needs about 1.3 GB of GPU memory"), "{err}");
+        assert!(err.contains("the 1.2 GB the GPU has for models"), "{err}");
+        assert!(err.contains("--gpu-layers"), "{err}");
+        assert_eq!(s.loaded(), ["a"]);
+    }
+
+    #[test]
+    fn the_least_recently_used_model_leaves_first() {
+        let s = Setup::new();
+        s.load("c").unwrap();
+        s.load("a").unwrap();
+        // c served a request after a loaded.
+        *s.mgr.models.read().unwrap()["c"].last_used.write().unwrap() = Instant::now() + Duration::from_secs(1);
+        s.load("b").unwrap();
+        assert_eq!(s.loaded(), ["b", "c"]);
+    }
+
+    #[test]
+    fn other_programs_taking_more_of_the_gpu_evict_more() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        // Another program takes 744 MB more: a and c still fit the budget
+        // measured at a's load, but not what the GPU has free now.
+        s.gpu.others.store(1000 * MIB, Ordering::SeqCst);
+        s.load("c").unwrap();
+        assert_eq!(s.loaded(), ["c"]);
+    }
+
+    #[test]
+    fn other_programs_are_measured_again_once_the_gpu_is_empty() {
+        let s = Setup::new();
+        s.gpu.others.store(1300 * MIB, Ordering::SeqCst);
+        let err = s.load("a").unwrap_err().to_string();
+        assert!(err.contains("1.3 GB of it used by other programs"), "{err}");
+        assert!(s.loaded().is_empty());
+    }
+
+    #[test]
+    fn a_model_kept_on_the_cpu_leaves_the_gpu_alone() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        s.load_with("b", LoadOptions { gpu_layers: Some(0), ..Default::default() }).unwrap();
+        assert_eq!(s.loaded(), ["a", "b"]);
+        assert_eq!(s.mgr.models.read().unwrap()["b"].gpu_bytes, 0);
+    }
+
+    #[test]
+    fn an_auto_sized_context_gets_what_the_gpu_has_left() {
+        let mut s = Setup::new();
+        s.mgr.default_n_ctx = 0;
+        s.load("a").unwrap();
+        s.load("c").unwrap();
+        // a gets the whole 1280 MB; c what a's 716 MB leave of it. (RAM
+        // available for the test is more than either.)
+        assert_eq!(*s.budgets.lock().unwrap(), [1280 * MIB, 564 * MIB]);
+    }
+
+    #[test]
+    fn without_a_discrete_gpu_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = FakeGpu::new(2048 * MIB, 0);
+        let weights = HashMap::from([("a.gguf", A), ("big.gguf", BIG)]);
+        let backend = GpuBackend { gpu, weights, budgets: Arc::default() };
+        let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0);
+        mgr.default_gpu_layers = 999;
+        for name in ["a", "big"] {
+            let path = dir.path().join(format!("{name}.gguf"));
+            std::fs::write(&path, b"GGUF").unwrap();
+            mgr.load_model_with_options(name, &path, LoadOptions::default()).unwrap();
+        }
+        assert!(mgr.is_loaded("a") && mgr.is_loaded("big"));
+    }
+
+    fn t(secs: u64) -> Instant {
+        let base = Instant::now();
+        base.checked_sub(Duration::from_secs(1_000)).unwrap_or(base) + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn evictions_stop_once_the_model_fits() {
+        let residents = [
+            ("old", 500, EvictionPriority::Normal, t(1)),
+            ("newer", 500, EvictionPriority::Normal, t(2)),
+            ("newest", 500, EvictionPriority::Normal, t(3)),
+        ];
+        assert!(gpu_evictions(2000, 500, residents).is_empty());
+        assert_eq!(gpu_evictions(1500, 500, residents), ["old"]);
+        assert_eq!(gpu_evictions(1200, 500, residents), ["old", "newer"]);
+    }
+
+    #[test]
+    fn evictions_take_low_priority_first_and_high_last() {
+        let residents = [
+            ("high_old", 500, EvictionPriority::High, t(1)),
+            ("normal", 500, EvictionPriority::Normal, t(2)),
+            ("low_recent", 500, EvictionPriority::Low, t(3)),
+        ];
+        assert_eq!(gpu_evictions(1000, 500, residents), ["low_recent", "normal"]);
+    }
+}
