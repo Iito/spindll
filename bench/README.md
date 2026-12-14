@@ -8,7 +8,7 @@ native Rust benchmark client (`src/bin/bench.rs`).
 ### 1. Build binaries
 
 ```bash
-cargo build --release --bin bench --features cli
+cargo build --release --bin bench --bin bench-pairs --features cli
 cargo build --release --bin spindll --features cli,http      # + mlx on Apple Silicon
 ```
 
@@ -50,8 +50,32 @@ Mac and the `lms` CLI (installed with LM Studio); on other platforms, use
 
 ### Before / after (merge gate)
 
-Compare two spindll builds to detect regressions. Exits with code 1 if
-tok/s drops beyond the threshold (default 5%).
+Compare two spindll builds to detect regressions. Both builds run at once,
+so the model has to fit in memory twice. After 3 warm-up runs on each, the
+gate sends them 20 pairs of requests: one to base and one to head, back to
+back, in an order a seeded coin picks. Whatever changes on the machine while
+it runs (heat, another program, the time of day) then reaches both builds
+alike, instead of passing for a difference between them.
+
+`bench-pairs` (`src/bin/bench_pairs.rs`) reads the pairs. For decode tok/s,
+time to first token and total time it reports the median of head's change
+against base over the pairs, with a 95% bootstrap interval, and the median
+change in the first and in the second half of the pairs. It exits with:
+
+- **1, regression**, when decode tok/s dropped by more than the threshold
+  (default 5%) and the whole interval is below zero.
+- **2, rerun**, when the two halves disagree by more than a point on decode
+  speed: the machine changed while the gate ran, so its result can't be
+  trusted either way.
+- **0, pass**, otherwise.
+
+Each pair uses the bench client's first built-in prompt, or the next of
+`--prompts`. A gate run with `--pairs 20` sends 46 requests.
+
+The interval covers the noise from pair to pair, not a fixed offset between
+the two server processes. On an M4 with gemma-3 1B, the same build on both
+sides came out at -0.6% (interval -0.9% to -0.1%) in one run and +0.1% in the
+next, so read a change under 1% as noise.
 
 ```bash
 # Compare next branch vs current branch (builds both from git refs)
@@ -84,7 +108,8 @@ bench/run.sh \
 | `--base-bin PATH` | — | Pre-built baseline binary (overrides `--base-ref`) |
 | `--head-bin PATH` | — | Pre-built candidate binary (overrides `--head-ref`) |
 | `--protocol PROTO` | http | `http` or `grpc` |
-| `--threshold N` | 5 | tok/s regression % that triggers exit 1 |
+| `--pairs N` | 20 | Base/head request pairs after the warm-ups, 6 or more |
+| `--threshold N` | 5 | Decode tok/s drop, in %, that fails the gate |
 
 ### In-process bench (`spindll bench`)
 
@@ -143,7 +168,7 @@ not expose a `top_k` override.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--output PATH` | `bench/results/<date>_<model>.md` | Markdown report path (`before-after` adds `before-after_` to the default name). Each run's prompt and generated text go to a `.txt` file of the same name |
+| `--output PATH` | `bench/results/<date>_<model>.md` | Markdown report path (`before-after` adds `before-after_` to the default name). Each run's prompt and generated text go to a `.txt` file of the same name; `before-after` keeps every request, with its pair and reply, in a `.jsonl` file instead |
 
 ---
 
