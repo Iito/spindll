@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use crate::engine::streaming::{GenerateParams, GenerateResult};
 use crate::engine::tools::{ToolChoice, ToolSpec};
 use super::traits::{BackendLoadParams, BackendModel, EmbedResult, InferenceBackend};
+use crate::scheduler::gpu_budget::GpuShape;
 
 // ---------------------------------------------------------------------------
 // Raw C declarations (matches mlx_bridge.h)
@@ -189,7 +190,28 @@ fn encode_tools(tools: &[ToolSpec], tool_choice: &ToolChoice) -> Option<CString>
 
 pub struct MlxBackend;
 
+/// The bytes of a model directory's safetensors files: its weights.
+fn safetensors_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "safetensors"))
+                .filter_map(|e| std::fs::metadata(e.path()).ok())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 impl InferenceBackend for MlxBackend {
+    /// Read from `config.json` and the weights' size, without loading.
+    fn gpu_shape(&self, path: &Path, _mmproj_path: Option<&Path>) -> Option<GpuShape> {
+        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("config.json")).ok()?).ok()?;
+        Some(GpuShape::from_mlx(&config, safetensors_bytes(path)))
+    }
+
     fn load_model(
         &self,
         path: &Path,
@@ -267,21 +289,7 @@ impl MlxSwiftEngine {
             .map(crate::model_store::download::kv_bpt_from_mlx_config)
             .unwrap_or(0);
 
-        let model_size_bytes: u64 = std::fs::read_dir(model_path)
-            .ok()
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .is_some_and(|ext| ext == "safetensors")
-                    })
-                    .filter_map(|e| std::fs::metadata(e.path()).ok())
-                    .map(|m| m.len())
-                    .sum()
-            })
-            .unwrap_or(0);
+        let model_size_bytes = safetensors_bytes(model_path);
 
         let is_vlm = unsafe { mlx_model_is_vlm(handle) } != 0;
 
@@ -861,6 +869,30 @@ mod tests {
         );
         let raw = engine.generate("The capital of France is", &params, |_| true).expect("generates");
         assert!(raw.prompt_tokens >= 4, "a raw prompt counted {} tokens", raw.prompt_tokens);
+    }
+
+    /// The GPU budget counts on Metal's numbers, as llama.cpp reads them, to
+    /// see an MLX model's memory, and to see it go when the model is freed.
+    /// MLX keeps freed buffers in a cache, which held all of gemma-3-1b's
+    /// 718 MiB after its model was freed until the bridge cleared it.
+    #[test]
+    #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
+    fn an_mlx_model_shows_in_metals_memory_until_it_is_freed() {
+        let used = || {
+            let m = crate::backend::llamacpp::gpu_memory();
+            m.total - m.free
+        };
+        let before = used();
+        let engine = test_model();
+        let weights = engine.model_size_bytes;
+        let loaded = used();
+        let params = GenerateParams { max_tokens: 32, temperature: 0.0, ..Default::default() };
+        let messages = [("user".to_string(), "Name three colours.".to_string())];
+        engine.generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |_| true).expect("chat generates");
+        drop(engine);
+        let freed = used();
+        assert!(loaded - before >= weights * 9 / 10, "{} MiB on the GPU for {} MiB of weights", (loaded - before) >> 20, weights >> 20);
+        assert!(freed <= before + (16 << 20), "{} MiB still on the GPU after the model was freed", (freed - before) >> 20);
     }
 
     #[test]

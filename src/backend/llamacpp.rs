@@ -139,6 +139,18 @@ fn discrete_only(devices: &[llama_cpp_2::LlamaBackendDevice]) -> Option<GpuMemor
     devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(devices))
 }
 
+/// On a Mac, the memory Metal recommends a process keep on Apple Silicon's
+/// GPU, and what is left of it, as llama.cpp reads them: MLX's arrays count
+/// in it too. `None` elsewhere.
+pub fn metal_gpu_memory() -> Option<GpuMemory> {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let devices = llama_cpp_2::list_llama_ggml_backend_devices();
+    devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(&devices))
+}
+
 /// Whether the discrete GPU's driver keeps what doesn't fit in the GPU's
 /// memory in system RAM instead of failing the allocation. NVIDIA's driver
 /// does that for CUDA on Windows (its "sysmem fallback", on by default).
@@ -966,6 +978,17 @@ mod tests {
     #[test]
     fn apple_silicon_has_no_discrete_gpu() {
         assert_eq!(discrete_gpu_memory(), None);
+    }
+
+    /// Metal recommends keeping part of the RAM on the GPU: two-thirds on
+    /// Macs up to 36 GB, three-quarters above.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_counts_its_gpu_against_metals_recommended_limit() {
+        let metal = metal_gpu_memory().expect("the Metal device");
+        let ram = crate::scheduler::budget::total_memory_bytes();
+        assert!(metal.total >= ram / 2 && metal.total <= ram * 4 / 5, "{} of {ram}", metal.total);
+        assert!(metal.free <= metal.total);
     }
 
     // A representative KV-per-token value (Llama-3-8B: 32 layers, 8 kv_heads, 128 head_dim, fp16).

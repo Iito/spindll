@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
-//! What a model takes on a discrete GPU, so the model manager can make room
-//! there before a load.
+//! What a model takes on a GPU, so the model manager can make room there
+//! before a load.
 //!
-//! On Apple Silicon the GPU shares system RAM, which the RAM budget in
-//! [`super::budget`] covers. A discrete GPU has its own memory, and llama.cpp
-//! doesn't refuse a model that doesn't fit in it: the load fails without a
-//! reason, or on Windows the driver spills the model into system RAM, where
-//! it runs several times slower.
+//! A discrete GPU has its own memory, and llama.cpp doesn't refuse a model
+//! that doesn't fit in it: the load fails without a reason, or on Windows the
+//! driver spills the model into system RAM, where it runs several times
+//! slower. On Apple Silicon the GPU shares system RAM, which the RAM budget in
+//! [`super::budget`] covers, but Metal recommends a process keep only part of
+//! it on the GPU (two-thirds on a 16 GB Mac): past that, macOS pages the GPU's
+//! memory and models slow down.
 
 /// Kept free on the GPU on top of what other programs use: llama.cpp and the
 /// GPU's math libraries allocate some buffers only once a request runs.
@@ -110,6 +112,30 @@ impl GpuShape {
         }
         let most = layers.min(self.n_layer.max(1));
         (1..most).rev().find(|&l| bytes(l) <= room).unwrap_or(0)
+    }
+
+    /// An MLX model's shape, from its `config.json` and the size of its
+    /// weights. A vision model keeps its language model's settings in
+    /// `text_config`. MLX projects only the token it samples from onto the
+    /// vocabulary, so its compute buffers come to the per-token scratch alone:
+    /// gemma-3-1b, 698 MiB of weights, took 718 MiB after a chat, and counts
+    /// as 766 at 2,048 tokens.
+    pub fn from_mlx(config: &serde_json::Value, weights: u64) -> Self {
+        let read = |key: &str| {
+            config
+                .get(key)
+                .or_else(|| config.get("text_config")?.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        GpuShape {
+            weights,
+            projector: 0,
+            n_layer: read("num_hidden_layers").unwrap_or(1),
+            kv_bytes_per_token: crate::model_store::download::kv_bpt_from_mlx_config(config),
+            n_vocab: 0,
+            n_ctx_train: read("max_position_embeddings").unwrap_or(0),
+        }
     }
 
     /// The weights alone, the part of them on the GPU.
@@ -261,6 +287,28 @@ mod tests {
         // Not even one layer next to the compute buffers.
         assert_eq!(llama.layers_that_fit(300 * MIB, 8192, 999, false), 0);
         assert_eq!(llama.layers_that_fit(0, 8192, 999, false), 0);
+    }
+
+    #[test]
+    fn an_mlx_model_reads_its_shape_from_its_config() {
+        // mlx-community/gemma-3-1b-it-4bit.
+        let gemma = serde_json::json!({
+            "num_hidden_layers": 26, "num_attention_heads": 4, "num_key_value_heads": 1,
+            "head_dim": 256, "hidden_size": 1152, "vocab_size": 262144, "max_position_embeddings": 32768,
+        });
+        let shape = GpuShape::from_mlx(&gemma, 732_000_000);
+        assert_eq!(shape, GpuShape {
+            weights: 732_000_000, projector: 0, n_layer: 26,
+            kv_bytes_per_token: 2 * 26 * 256 * 2, n_vocab: 0, n_ctx_train: 32_768,
+        });
+        // 698 MiB of weights, 52 of KV cache and 16 of scratch at 2,048
+        // tokens: above the 718 MiB it took after a chat.
+        assert_eq!(shape.bytes(2048, 999) >> 20, 766);
+        // A vision model's language settings sit in text_config.
+        let vision = serde_json::json!({ "text_config": gemma, "vision_config": {} });
+        assert_eq!(GpuShape::from_mlx(&vision, 1), GpuShape { weights: 1, ..shape });
+        // An incomplete config still counts the weights.
+        assert_eq!(GpuShape::from_mlx(&serde_json::json!({}), 5).bytes(2048, 999), 5 + 2048 * 8 * 1024);
     }
 
     #[test]
