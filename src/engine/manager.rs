@@ -452,47 +452,35 @@ impl ModelManager {
         if budget == 0 {
             return Ok(pending);
         }
-        const GB: f64 = 1_073_741_824.0;
-
-        {
-            let models = self.models.read().unwrap();
-            let mut kept: Vec<&str> = models
-                .iter()
-                .filter(|(_, m)| !priority.may_evict(m.priority))
-                .map(|(name, _)| name.as_str())
-                .collect();
-            let kept_bytes: u64 = kept.iter().map(|name| loaded_model_memory_bytes(&models[*name])).sum();
-            if kept_bytes + needed > budget {
-                if kept.is_empty() {
-                    anyhow::bail!("model needs {:.1} GB but budget is {:.1} GB", needed as f64 / GB, budget as f64 / GB);
-                }
-                kept.sort_unstable();
-                anyhow::bail!(
-                    "model needs {:.1} GB, more than the {:.1} GB the {:.1} GB budget has left next to models of higher priority, which a load doesn't evict ({})",
-                    needed as f64 / GB,
-                    budget.saturating_sub(kept_bytes) as f64 / GB,
-                    budget as f64 / GB,
-                    kept.join(", "),
-                );
-            }
+        if let Some(e) = no_room_beside_kept(&self.models.read().unwrap(), needed, priority, budget) {
+            return Err(e);
         }
 
         loop {
-            let used = self.total_loaded_bytes();
-            if used + needed <= budget {
-                return Ok(pending);
-            }
-
+            // What is loaded and what may go, read under one lock: another
+            // load may evict or add models in between.
             let victim = {
                 let models = self.models.read().unwrap();
-                pick_evict_victim(
+                let used: u64 = models.values().map(loaded_model_memory_bytes).sum();
+                if used + needed <= budget {
+                    return Ok(pending);
+                }
+                let victim = pick_evict_victim(
                     models
                         .iter()
                         .filter(|(_, m)| priority.may_evict(m.priority))
                         .map(|(name, m)| (name.as_str(), m.priority, m.last_use())),
                 )
-                .map(str::to_string)
-                .expect("models of higher priority leave room for this one")
+                .map(str::to_string);
+                match victim {
+                    Some(victim) => victim,
+                    // Only models this load may not evict are left, and they
+                    // leave it too little room.
+                    None => {
+                        return Err(no_room_beside_kept(&models, needed, priority, budget)
+                            .unwrap_or_else(|| anyhow::anyhow!("no model left to evict for this one")));
+                    }
+                }
             };
 
             tracing::warn!(model = %victim, "evicting model under VRAM pressure");
@@ -1523,6 +1511,38 @@ where
         .map(|(name, _, _)| name)
 }
 
+/// The error for a load of `priority` that needs `needed` bytes of a RAM
+/// `budget` when the models it may not evict leave it too little, or `None`
+/// when they leave enough.
+fn no_room_beside_kept(
+    models: &HashMap<String, LoadedModel>,
+    needed: u64,
+    priority: EvictionPriority,
+    budget: u64,
+) -> Option<anyhow::Error> {
+    const GB: f64 = 1_073_741_824.0;
+    let mut kept: Vec<&str> = models
+        .iter()
+        .filter(|(_, m)| !priority.may_evict(m.priority))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let kept_bytes: u64 = kept.iter().map(|name| loaded_model_memory_bytes(&models[*name])).sum();
+    if kept_bytes + needed <= budget {
+        return None;
+    }
+    if kept.is_empty() {
+        return Some(anyhow::anyhow!("model needs {:.1} GB but budget is {:.1} GB", needed as f64 / GB, budget as f64 / GB));
+    }
+    kept.sort_unstable();
+    Some(anyhow::anyhow!(
+        "model needs {:.1} GB, more than the {:.1} GB the {:.1} GB budget has left next to models of higher priority, which a load doesn't evict ({})",
+        needed as f64 / GB,
+        budget.saturating_sub(kept_bytes) as f64 / GB,
+        budget as f64 / GB,
+        kept.join(", "),
+    ))
+}
+
 /// The layers `ask` loads with when `room` bytes of the GPU are for it, and
 /// the note a failed load or request adds to its error: `layers` when they
 /// fit. When they don't, the most that fit; or `layers` all the same, with a
@@ -2073,6 +2093,23 @@ mod tests {
         let err = mgr.load_model_with_options("late", &p_late, LoadOptions::default()).unwrap_err().to_string();
         assert!(err.contains("models of higher priority, which a load doesn't evict (high, high2)"), "{err}");
         assert!(mgr.is_loaded("high") && mgr.is_loaded("high2"));
+    }
+
+    #[test]
+    fn the_room_beside_models_a_load_may_not_evict_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(4350);
+        let path = fake_model_file(dir.path(), "high.gguf", 100);
+        mgr.load_model_with_options("high", &path, LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        let models = mgr.models.read().unwrap();
+        // "high" takes 2148 of the 4350: 2202 are left beside it.
+        assert!(no_room_beside_kept(&models, 2000, EvictionPriority::Normal, 4350).is_none());
+        let err = no_room_beside_kept(&models, 2300, EvictionPriority::Normal, 4350).unwrap().to_string();
+        assert!(err.contains("next to models of higher priority, which a load doesn't evict (high)"), "{err}");
+        // A load of its priority may evict it: only the budget limits that one.
+        assert!(no_room_beside_kept(&models, 2300, EvictionPriority::High, 4350).is_none());
+        let err = no_room_beside_kept(&models, 5000, EvictionPriority::High, 4350).unwrap().to_string();
+        assert!(err.contains("but budget is"), "{err}");
     }
 
     #[test]
