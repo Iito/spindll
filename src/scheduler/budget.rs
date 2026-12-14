@@ -124,15 +124,11 @@ fn available_memory_platform(_sys: &System) -> u64 {
             page_size = 16384;
         }
 
-        // Activity Monitor's "Available" = free + inactive + purgeable +
-        // speculative. Speculative pages are file-cache prefetch that the
-        // kernel reclaims first under pressure, so leaving them out
-        // understates by 1–2 GB on a typical Mac.
-        (info.free_count as u64
-            + info.inactive_count as u64
-            + info.purgeable_count as u64
-            + info.speculative_count as u64)
-            * page_size
+        // Free, inactive and purgeable pages. The free count already holds
+        // the speculative pages, file-cache prefetch the kernel reclaims
+        // first (mach/vm_statistics.h), so adding them again counted them
+        // twice: 1 GB too many at one reading on a 16 GB M4.
+        (info.free_count as u64 + info.inactive_count as u64 + info.purgeable_count as u64) * page_size
     }
 }
 
