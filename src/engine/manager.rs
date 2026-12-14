@@ -474,9 +474,10 @@ impl ModelManager {
             self.join_scheduler(&victim);
         }
 
-        // Other programs may have taken more of the GPU since it was measured.
+        // Other programs may have taken more of the GPU since it was measured:
+        // the model needs room in what is free now as well, margin included.
         loop {
-            let free = (gpu.probe)().free;
+            let free = (gpu.probe)().free.saturating_sub(gpu_budget::MARGIN);
             if needed <= free {
                 let used: u64 = on_gpu(&self.models.read().unwrap()).iter().map(|r| r.1).sum();
                 return Ok(room.saturating_sub(used).min(free));
@@ -486,7 +487,7 @@ impl ModelManager {
                 .map(str::to_string);
             let Some(victim) = victim else {
                 anyhow::bail!(
-                    "{name} needs about {} of GPU memory, and the GPU has {} free with no other model of spindll's on it. Other programs use the rest. {advice}",
+                    "{name} needs about {} of GPU memory, and with no other model of spindll's on the GPU, {} of it is free for models. Other programs use the rest. {advice}",
                     gigabytes(needed),
                     gigabytes(free),
                 );
@@ -2721,6 +2722,18 @@ mod gpu_budget_tests {
         s.gpu.others.store(1000 * MIB, Ordering::SeqCst);
         s.load("c").unwrap();
         assert_eq!(s.loaded(), ["c"]);
+    }
+
+    #[test]
+    fn a_model_other_programs_leave_no_room_for_fails_after_the_evictions() {
+        let s = Setup::new();
+        s.load("a").unwrap();
+        // Another program takes so much that c can't fit even once a is gone.
+        s.gpu.others.store(1700 * MIB, Ordering::SeqCst);
+        let err = s.load("c").unwrap_err().to_string();
+        assert!(err.contains("c needs about 0.4 GB of GPU memory"), "{err}");
+        assert!(err.contains("with no other model of spindll's on the GPU, 0.0 GB of it is free for models"), "{err}");
+        assert!(s.loaded().is_empty());
     }
 
     #[test]
