@@ -43,7 +43,9 @@ manager.set_warm_up(true);
 // llama.cpp context between requests, and a request reads only what follows
 // the longest prefix (16 tokens or more) it shares with the request before.
 // With the in-memory KV cache on (above), a conversation another one replaces
-// is saved there, and picked up again when it comes back.
+// is saved there, and picked up again when it comes back. With the disk tier on
+// too, one the in-memory cache pushes out is written to disk in the background
+// and comes back from there.
 // GenerateResult::cached_tokens says how many it kept. Turn it off with:
 // manager.set_prefix_reuse(false);
 
@@ -70,7 +72,7 @@ manager.generate(&m.key, "Hello!", &GenerateParams::default(), None, |token| {
 
 ### MLX prompt cache
 
-MLX models don't use the manager's KV cache. The Swift bridge keeps its own prompt cache, on by default: a RAM tier per model (512 MB) and a disk tier shared by all models (2 GB). See [mlx-bridge.md](mlx-bridge.md#prompt-kv-cache). Only `generate_chat` reaches it. To change the budgets or compress the cache, call these before the first MLX load. They exist only on Apple Silicon macOS builds with the `mlx` feature:
+MLX models don't use the manager's KV cache. The Swift bridge keeps its own prompt cache, on by default: a RAM tier per model (512 MB) and a disk tier shared by all models (3 GB). See [mlx-bridge.md](mlx-bridge.md#prompt-kv-cache). Only `generate_chat` reaches it. To change the budgets or compress the cache, call these before the first MLX load. They exist only on Apple Silicon macOS builds with the `mlx` feature:
 
 ```rust
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

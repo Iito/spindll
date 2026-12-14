@@ -32,7 +32,7 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **Agent-client APIs** -- Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), so Claude Code and Codex CLI run against spindll as a local backend
 - **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded
 - **Continuous batching** -- concurrent requests to the same model share a single context via sequence IDs
-- **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; a chat that another one replaced picks up again from the in-memory KV cache; MLX models reuse prefixes through their own prompt cache
+- **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; a chat that another one replaced picks up again from the in-memory KV cache, or from disk once that cache has pushed it out; MLX models reuse prefixes through their own prompt cache
 - **KV cache** -- prompt caches in memory and on disk, with optional ChaCha20-Poly1305 encryption at rest; the disk one matches whole prompts, and the in-memory one also finds a saved prompt or conversation by its longest shared prefix; the `Prefill` call fills them ahead of a request
 - **Chat templates** -- reads the template from GGUF metadata, falls back to ChatML, and honors a sidecar override named after the model file plus `.jinja` (e.g. `model.gguf.jinja`; raw Jinja or a built-in name like `gemma`) for models shipping a broken or missing template
 - **GGUF metadata** -- extracts model name, description, and architecture from file headers
@@ -116,7 +116,7 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 --max-tokens <N>           Max tokens to generate [default: 512]
 --ctx-size <N>             Context window size [default: 2048]
 --budget <SIZE>            Memory budget (e.g. "8G", omit=RAM usable without swap, "0"=total RAM)
---kv-cache [<SIZE>]        Enable KV cache for prompt prefixes [default: 2G when enabled]
+--kv-cache [<SIZE>]        Enable KV cache for prompt prefixes [default: 3G when enabled]
 --kv-scheme <SCHEME>       Compress MLX models' KV cache, e.g. turbo8v3 [default: f16]
 --image <PATH>             Image to send with the prompt, for vision models
                            (--features vision)
@@ -144,7 +144,7 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            counted from the compressor's swap line; the kernel's
                            available memory elsewhere). Pass "0" to use total
                            RAM (trust unified-memory paging).
---kv-cache <SIZE>          Disk KV cache size for prompt prefixes, on by default [default: 2G]
+--kv-cache <SIZE>          Disk KV cache size for prompt prefixes, on by default [default: 3G]
 --no-kv-cache              Turn off the KV cache (disk and in-memory tiers)
 --kv-ram-cache <SIZE>      In-memory KV cache [default: 512M]
 --no-kv-ram-cache          Turn off the in-memory KV cache

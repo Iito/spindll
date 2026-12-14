@@ -18,7 +18,7 @@ use crate::backend::{BackendLoadParams, BackendModel, InferenceBackend};
 use crate::model_store::registry::ModelFormat;
 
 use super::batch::{BatchEvent, BatchRequest, BatchScheduler};
-use super::kv_cache::KvCache;
+use super::kv_cache::{KvCache, spill_into};
 use super::kv_ram_cache::KvRamCache;
 use super::metrics::Metrics;
 use super::ram_cache::RamCache;
@@ -115,7 +115,7 @@ pub struct ModelManager {
     default_n_ctx: u32,
     default_gpu_layers: u32,
     memory_budget: u64,
-    kv_cache: Option<KvCache>,
+    kv_cache: Option<Arc<KvCache>>,
     kv_ram_cache: Option<KvRamCache>,
     ram_cache: Option<RamCache>,
     metrics: Arc<Metrics>,
@@ -655,12 +655,23 @@ impl ModelManager {
     /// explicitly via [`Self::enable_kv_ram_cache`] so `--no-kv-ram-cache`
     /// can fully disable it.
     pub fn enable_kv_cache(&mut self, max_bytes: u64) {
-        self.kv_cache = Some(KvCache::new(max_bytes));
+        self.kv_cache = Some(Arc::new(KvCache::new(max_bytes)));
+        self.wire_kv_spill();
     }
 
     /// Enable the in-memory KV state cache with the given max size in bytes.
     pub fn enable_kv_ram_cache(&mut self, max_bytes: u64) {
         self.kv_ram_cache = Some(KvRamCache::new(max_bytes));
+        self.wire_kv_spill();
+    }
+
+    /// With both KV tiers on, let the in-memory one hand the conversations it
+    /// pushes out to the disk one, so a chat that comes back after many others
+    /// still starts from its saved state.
+    fn wire_kv_spill(&mut self) {
+        if let (Some(disk), Some(ram)) = (&self.kv_cache, &mut self.kv_ram_cache) {
+            ram.set_spill(spill_into(disk));
+        }
     }
 
     /// Disable the in-memory KV state cache.
@@ -675,12 +686,13 @@ impl ModelManager {
 
     /// Enable the KV cache with a custom directory.
     pub fn enable_kv_cache_with_dir(&mut self, dir: std::path::PathBuf, max_bytes: u64) {
-        self.kv_cache = Some(KvCache::with_dir(dir, max_bytes));
+        self.kv_cache = Some(Arc::new(KvCache::with_dir(dir, max_bytes)));
+        self.wire_kv_spill();
     }
 
     /// Returns a reference to the KV cache, if enabled.
     pub fn kv_cache(&self) -> Option<&KvCache> {
-        self.kv_cache.as_ref()
+        self.kv_cache.as_deref()
     }
 
     /// Returns a reference to the engine's metrics counters.
@@ -846,7 +858,7 @@ impl ModelManager {
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
         let caches = (self.kv_cache.is_some() || self.kv_ram_cache.is_some()).then(|| ExactCaches {
-            disk: self.kv_cache.as_ref(),
+            disk: self.kv_cache.as_deref(),
             ram: self.kv_ram_cache.as_ref(),
             model_name,
             model_digest: &loaded.digest,

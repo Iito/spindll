@@ -113,7 +113,7 @@ enum Commands {
         #[arg(long)]
         budget: Option<String>,
 
-        /// Disk KV cache size for prompt prefixes (e.g. "2G", default 2G)
+        /// Disk KV cache size for prompt prefixes (e.g. "2G", default 3G)
         #[arg(long, conflicts_with = "no_kv_cache")]
         kv_cache: Option<String>,
 
@@ -182,7 +182,7 @@ enum Commands {
         #[arg(long)]
         budget: Option<String>,
 
-        /// Enable KV cache for prompt prefixes (e.g. "2G", default 2G when enabled)
+        /// Enable KV cache for prompt prefixes (e.g. "2G", default 3G when enabled)
         #[arg(long)]
         kv_cache: Option<Option<String>>,
 
@@ -337,6 +337,16 @@ fn apply_kv_scheme(scheme: Option<&str>) -> anyhow::Result<()> {
             "--kv-scheme {s} needs the MLX backend (Apple Silicon, built with --features mlx)"
         ),
     }
+}
+
+/// The disk KV cache's size when `--kv-cache` gives none. Behind the 512 MB
+/// in-memory tier it keeps ten chats that each opened with 2,000 tokens on
+/// an 8B model, about 250 MiB of KV each; at 2 GB the oldest of ten fell out.
+const DEFAULT_KV_CACHE_BYTES: u64 = 3 * 1_073_741_824;
+
+/// The disk KV cache's size in bytes, from `--kv-cache` if it gives one.
+fn kv_cache_bytes(size: Option<&str>) -> u64 {
+    size.map(|s| parse_size_bytes(Some(s))).unwrap_or(DEFAULT_KV_CACHE_BYTES)
 }
 
 /// Parse a human-readable size like "2G", "512M" into bytes. Defaults to 2GB.
@@ -670,10 +680,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 spindll::engine::ModelManager::new(ctx_size, gpu_layers, mem.budget)?;
 
             if !no_kv_cache {
-                let bytes = kv_cache
-                    .as_deref()
-                    .map(|s| parse_size_bytes(Some(s)))
-                    .unwrap_or(2 * 1_073_741_824);
+                let bytes = kv_cache_bytes(kv_cache.as_deref());
                 manager.enable_kv_cache(bytes);
                 println!("kv cache: {:.1} GB max", bytes as f64 / 1_073_741_824.0);
 
@@ -822,7 +829,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                 spindll::engine::ModelManager::new(ctx_size, None, mgr_budget)?;
 
             if let Some(cache_size) = kv_cache {
-                let bytes = parse_size_bytes(cache_size.as_deref());
+                let bytes = kv_cache_bytes(cache_size.as_deref());
                 manager.enable_kv_cache(bytes);
             }
             apply_kv_scheme(requested_kv_scheme(kv_scheme.as_deref()))?;
@@ -1233,6 +1240,15 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten chats of 2,000 tokens on an 8B model need about 2.5 GB of KV; the
+    /// default has to hold them behind the 512 MB in-memory tier.
+    #[test]
+    fn the_disk_kv_cache_holds_three_gb_unless_told_otherwise() {
+        assert_eq!(kv_cache_bytes(None), 3 * 1_073_741_824);
+        assert_eq!(kv_cache_bytes(Some("4G")), 4 * 1_073_741_824);
+        assert_eq!(kv_cache_bytes(Some("512M")), 512 * 1_048_576);
+    }
 
     #[test]
     fn grpc_port_flag_wins_without_touching_the_lockfile() {

@@ -655,6 +655,7 @@ impl Suite {
         });
         server.stop();
         self.batch_checks();
+        self.disk_switch_checks();
     }
 
     /// `serve --batch-slots 2`. 0.10.0 gave its batch context one llama.cpp
@@ -689,6 +690,48 @@ impl Suite {
                 Some(_) => Found::pass("exited 0"),
             }
             .logs(server.logs()))
+        });
+        server.stop();
+    }
+
+    /// `serve --kv-ram-cache 1M`: an in-memory KV cache too small for any of
+    /// these chats, so each one set aside goes straight to the disk tier. Up
+    /// to 0.10.2, a chat the in-memory cache couldn't hold was gone, and one
+    /// that came back read its whole prompt again.
+    fn disk_switch_checks(&mut self) {
+        let model = profile::TEXT.repo;
+        let title = "serve with a 1 MB in-memory KV cache and answer /health";
+        let Some(mut server) = self.start_server_with("server.disk-start", title, model, "serve-disk", &["--kv-ram-cache", "1M"]) else {
+            return;
+        };
+        let url = format!("{}/v1/chat/completions", server.base());
+        let system = long_system_prompt();
+        let send = |s: &Suite, messages: Value| -> Result<Asked> {
+            let body = json!({"model": model, "messages": messages, "temperature": 0, "max_tokens": 16});
+            let started = Instant::now();
+            let (status, reply) = http::post_json(&s.client, &url, &body)?;
+            Ok(Asked { status, reply, elapsed: started.elapsed() })
+        };
+        self.check("server.disk-switch", "a chat pushed out of memory picks up where it left off, from disk", |s| {
+            let first = send(s, json!([{"role": "system", "content": system}, {"role": "user", "content": profile::CAPITAL_PROMPT}]))?;
+            let other = send(s, json!([
+                {"role": "system", "content": other_system_prompt()},
+                {"role": "user", "content": "Name a metal. Answer with one word."},
+            ]))?;
+            if other.status != 200 {
+                return Ok(Found::fail(format!("the other chat got HTTP {}", other.status)).logs(server.logs()));
+            }
+            // The first chat goes to disk on a thread of its own once the other
+            // one replaces it; give that thread a moment.
+            std::thread::sleep(Duration::from_secs(2));
+            let back = send(s, json!([
+                {"role": "system", "content": system},
+                {"role": "user", "content": profile::CAPITAL_PROMPT},
+                {"role": "assistant", "content": first.text()},
+                {"role": "user", "content": "What is the capital of Japan? Answer with one word."},
+            ]))?;
+            let metrics = json!({"back_ms": back.elapsed.as_millis() as u64});
+            Ok(verdict(reuse_verdict(&back, "tokyo"), server.logs()).metrics(metrics))
         });
         server.stop();
     }
