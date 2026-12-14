@@ -8,19 +8,19 @@ use sysinfo::System;
 pub struct MemoryBudget {
     /// Total physical RAM in bytes.
     pub total_ram: u64,
-    /// Currently available RAM in bytes.
+    /// RAM a model can take right now before the system starts swapping,
+    /// in bytes.
     pub available_ram: u64,
-    /// Maximum bytes allowed for loaded models (user-configured, or full
+    /// Maximum bytes allowed for loaded models (user-configured, or
     /// `available_ram` if omitted).
     pub budget: u64,
 }
 
 impl MemoryBudget {
     /// Detect system memory. If budget_str is provided (e.g. "8G"), use that
-    /// (clamped to total RAM). `"0"` means total RAM. If omitted, use the
-    /// full live availability — `available_memory_platform` already excludes
-    /// wired+active pages the OS is using, so reserving an extra margin on
-    /// top of that double-counts the OS overhead.
+    /// (clamped to total RAM). `"0"` means total RAM. If omitted, use what
+    /// a model can take before the system starts swapping: the kernel's own
+    /// estimate on Linux, `bytes_before_swap` on macOS.
     pub fn detect(budget_str: Option<&str>) -> Self {
         let (total_ram, available_ram) = memory_snapshot();
 
@@ -56,12 +56,83 @@ impl MemoryBudget {
     }
 }
 
-/// On macOS, sysinfo's `available_memory()` only returns free pages. macOS
-/// aggressively caches files in inactive/purgeable/speculative pages that
-/// are immediately reclaimable under pressure. We query `host_statistics64`
-/// to include those — matches Activity Monitor's "Memory Available".
+/// On macOS, sysinfo's `available_memory()` only returns free pages; this
+/// counts what a model can take before macOS starts swapping instead.
 #[cfg(target_os = "macos")]
-fn available_memory_platform(_sys: &System) -> u64 {
+fn available_memory_platform(sys: &System) -> u64 {
+    match vm_pages() {
+        Some((pages, page_size)) => bytes_before_swap(&pages, page_size),
+        None => sys.available_memory(),
+    }
+}
+
+/// The page counts [`bytes_before_swap`] works from.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct VmPages {
+    /// Free pages, the speculative ones (file-cache prefetch) included.
+    free: u64,
+    active: u64,
+    inactive: u64,
+    purgeable: u64,
+    /// Pages the compressor occupies.
+    compressor: u64,
+    /// Pages the compressor holds, counted before compression.
+    compressed: u64,
+}
+
+/// macOS starts swapping once its compressor holds this share of the memory
+/// that isn't wired: xnu's swap threshold on a Mac with more than 3 GB.
+/// Swap began at 59 to 60% in both probe runs that reached it on a 16 GB M4.
+#[cfg(any(target_os = "macos", test))]
+const SWAP_LINE: f64 = 0.6;
+
+/// The compression ratio assumed while the compressor is empty.
+#[cfg(any(target_os = "macos", test))]
+const EMPTY_COMPRESSOR_RATIO: f64 = 2.0;
+
+/// What a model can take before macOS starts swapping, in bytes.
+///
+/// macOS makes room for an allocation by handing out free and purgeable
+/// pages, dropping file cache and compressing other programs' memory, and it
+/// starts swapping once the compressor holds [`SWAP_LINE`] of the memory that
+/// isn't wired. Counting free, inactive and purgeable pages as available
+/// overstates that on a busy Mac, where most inactive pages hold other
+/// programs' memory.
+///
+/// This takes free and purgeable pages as given and assumes everything past
+/// them comes from compression at the compressor's current ratio, the case
+/// that fills it fastest, then stops where the compressor would reach the
+/// line. It never counts more than free, inactive and purgeable pages, nor
+/// less than one page: a budget of 0 would mean all of RAM.
+#[cfg(any(target_os = "macos", test))]
+fn bytes_before_swap(p: &VmPages, page_size: u64) -> u64 {
+    let given = (p.free + p.purgeable) as f64;
+    let unwired = (p.free + p.active + p.inactive) as f64;
+    let compressor = p.compressor as f64;
+    let ratio = if p.compressor > 0 && p.compressed > p.compressor {
+        p.compressed as f64 / compressor
+    } else {
+        EMPTY_COMPRESSOR_RATIO
+    };
+    // Each page compression frees adds 1 / (ratio - 1) pages to the compressor.
+    let growth = 1.0 / (ratio - 1.0);
+    // Taking g pages leaves unwired + compressor - g pages that aren't wired,
+    // and swapping starts once the compressor holds SWAP_LINE of them.
+    let keep = 1.0 - SWAP_LINE;
+    let without_compressing = unwired - compressor * keep / SWAP_LINE;
+    let pages = if without_compressing <= given {
+        without_compressing
+    } else {
+        (SWAP_LINE * unwired - keep * compressor + growth * given) / (SWAP_LINE + growth)
+    };
+    let available = p.free + p.inactive + p.purgeable;
+    (pages.max(1.0) as u64).min(available).max(1) * page_size
+}
+
+/// Page counts from `host_statistics64`, and the page size.
+#[cfg(target_os = "macos")]
+fn vm_pages() -> Option<(VmPages, u64)> {
     use std::mem::{MaybeUninit, size_of};
 
     const HOST_VM_INFO64: i32 = 4;
@@ -110,7 +181,7 @@ fn available_memory_platform(_sys: &System) -> u64 {
 
         let ret = host_statistics64(host, HOST_VM_INFO64, info.as_mut_ptr(), &mut count);
         if ret != KERN_SUCCESS {
-            return _sys.available_memory();
+            return None;
         }
 
         let info = info.assume_init();
@@ -124,11 +195,17 @@ fn available_memory_platform(_sys: &System) -> u64 {
             page_size = 16384;
         }
 
-        // Free, inactive and purgeable pages. The free count already holds
-        // the speculative pages, file-cache prefetch the kernel reclaims
-        // first (mach/vm_statistics.h), so adding them again counted them
-        // twice: 1 GB too many at one reading on a 16 GB M4.
-        (info.free_count as u64 + info.inactive_count as u64 + info.purgeable_count as u64) * page_size
+        let pages = VmPages {
+            // The free count already holds the speculative pages
+            // (mach/vm_statistics.h).
+            free: info.free_count as u64,
+            active: info.active_count as u64,
+            inactive: info.inactive_count as u64,
+            purgeable: info.purgeable_count as u64,
+            compressor: info.compressor_page_count as u64,
+            compressed: info.total_uncompressed_pages_in_compressor,
+        };
+        Some((pages, page_size))
     }
 }
 
@@ -265,18 +342,80 @@ mod tests {
         assert!(m.available_ram <= m.total_ram, "available must not exceed total");
     }
 
-    // Item 12 (macOS): available_ram includes reclaimable pages so it should
-    // be well above the sysinfo free-only value (typically > 100 MB even under load).
+    // macOS: the live page counts come through, and the budget stays within
+    // free, inactive and purgeable pages. A busy Mac can be close to its swap
+    // line, so there's no floor to check beyond one page.
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_available_includes_reclaimable_pages() {
-        let m = MemoryBudget::detect(None);
-        const MIN_EXPECTED: u64 = 100 * 1_048_576; // 100 MB
-        assert!(
-            m.available_ram >= MIN_EXPECTED,
-            "macOS available_ram ({} MB) should include inactive+purgeable+speculative pages",
-            m.available_ram / 1_048_576
-        );
+    fn macos_reads_the_page_counts() {
+        let (pages, page_size) = vm_pages().expect("host_statistics64");
+        assert!(pages.free + pages.active + pages.inactive > 0);
+        let available = (pages.free + pages.inactive + pages.purgeable).max(1) * page_size;
+        let budget = bytes_before_swap(&pages, page_size);
+        assert!((page_size..=available).contains(&budget), "{budget} of {available}");
+    }
+
+    /// Page counts in MiB, as a probe read them, turned into 16 KiB pages.
+    fn mib_pages(free: u64, active: u64, inactive: u64, purgeable: u64, compressor: u64, compressed: u64) -> VmPages {
+        const PAGES: u64 = 64;
+        VmPages {
+            free: free * PAGES,
+            active: active * PAGES,
+            inactive: inactive * PAGES,
+            purgeable: purgeable * PAGES,
+            compressor: compressor * PAGES,
+            compressed: compressed * PAGES,
+        }
+    }
+
+    fn mib_before_swap(pages: &VmPages) -> u64 {
+        bytes_before_swap(pages, 16_384) / 1_048_576
+    }
+
+    // A 16 GB M4 with 3 GB already in its compressor and 7.2 GB free,
+    // inactive or purgeable. Wiring 8.5 GB within a second, just past the
+    // 8.4 GB it was counted as having before, pushed it 1.2 GB into swap.
+    #[test]
+    fn a_busy_mac_keeps_back_what_compression_would_push_into_swap() {
+        let busy = mib_pages(4894, 3508, 2314, 173, 3092, 10_424);
+        let budget = mib_before_swap(&busy);
+        assert!((7_000..7_300).contains(&budget), "{budget} MiB");
+    }
+
+    // The same Mac earlier with 2 GB compressed: wiring 32 MiB at a time, it
+    // took 7.1 GB before the first swap-out. Far from the line, the budget is
+    // all its free, inactive and purgeable pages.
+    #[test]
+    fn a_mac_far_from_the_line_gets_its_free_inactive_and_purgeable_pages() {
+        let calm = mib_pages(300, 5742, 5746, 772, 2033, 7800);
+        assert_eq!(mib_before_swap(&calm), 300 + 5746 + 772);
+    }
+
+    // A 24 GB M4 Pro holding 14 GB of file cache wired 9.3 GB within a second
+    // without swapping. Counting all of it as compressible keeps 1.4 GB back,
+    // but the budget still covers that grab.
+    #[test]
+    fn a_mac_full_of_file_cache_still_covers_a_grab_that_did_not_swap() {
+        let cached = mib_pages(550, 8983, 10_577, 192, 583, 1487);
+        let budget = mib_before_swap(&cached);
+        assert!((9_472..550 + 10_577 + 192).contains(&budget), "{budget} MiB");
+    }
+
+    #[test]
+    fn a_mac_past_the_line_gets_one_page_not_zero() {
+        // The compressor holds 70% of the memory that isn't wired.
+        let swapping = mib_pages(100, 1000, 900, 0, 4667, 14_000);
+        assert_eq!(bytes_before_swap(&swapping, 16_384), 16_384);
+    }
+
+    #[test]
+    fn an_empty_compressor_counts_two_to_one() {
+        // Past the free gigabyte each page taken adds one to the compressor:
+        // (0.6 * 6144 + 1024) / (0.6 + 1) = 2944 MiB, give or take a page of
+        // rounding.
+        let fresh = mib_pages(1024, 2048, 3072, 0, 0, 0);
+        let bytes = bytes_before_swap(&fresh, 16_384);
+        assert!(bytes.abs_diff(2944 * 1_048_576) <= 16_384, "{bytes}");
     }
 
     // Default-mode clamp: when no explicit budget is set, load_budget_with_scheduler
