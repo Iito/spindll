@@ -35,22 +35,30 @@ int32_t mlx_generate(
     uint32_t*        prompt_tokens
 );
 
+// Reply-done callback: called once when a chat's reply is complete, with the
+// number of completion tokens generated and the prompt's token count, before
+// mlx_chat_generate saves the chat to its prompt cache.
+typedef void (*MlxReplyDoneCallback)(int32_t generated, uint32_t prompt_tokens, void* user_data);
+
 // Render `messages_json` (as for mlx_apply_chat_template, with `tools_json`
 // or NULL) through the model's chat template and generate from the token ids,
 // reusing a cached prefix when the prompt cache holds one.
-// Returns the number of completion tokens generated, or -1 on error.
+// Returns the number of completion tokens generated, or -1 on error, once the
+// chat is saved to the prompt cache. `reply_done`, when not NULL, gets the
+// counts earlier, as soon as the reply is complete.
 // `prompt_tokens`, when not NULL, receives the rendered prompt's token count.
 int32_t mlx_chat_generate(
-    MlxModelHandle*  handle,
-    const char*      messages_json,
-    const char*      tools_json,
-    uint32_t         max_tokens,
-    float            temperature,
-    float            top_p,
-    uint32_t         seed,
-    MlxTokenCallback callback,
-    void*            user_data,
-    uint32_t*        prompt_tokens
+    MlxModelHandle*      handle,
+    const char*          messages_json,
+    const char*          tools_json,
+    uint32_t             max_tokens,
+    float                temperature,
+    float                top_p,
+    uint32_t             seed,
+    MlxTokenCallback     callback,
+    void*                user_data,
+    uint32_t*            prompt_tokens,
+    MlxReplyDoneCallback reply_done
 );
 
 // Render a chat template using the model's tokenizer.
