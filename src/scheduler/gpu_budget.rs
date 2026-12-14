@@ -55,7 +55,10 @@ impl GpuShape {
 
     /// Bytes the model takes on the GPU with `gpu_layers` of its layers there
     /// and an `n_ctx`-token context. Layers left on the CPU keep their share
-    /// of the weights and the KV cache in system RAM.
+    /// of the weights and the KV cache in system RAM. Every layer holds the
+    /// whole context, sliding-window ones too: llama.cpp's default context
+    /// parameters give those a full-size cache (`swa_full`), and spindll keeps
+    /// them.
     pub fn bytes(&self, n_ctx: u32, gpu_layers: u32) -> u64 {
         if gpu_layers == 0 {
             return 0;
@@ -132,8 +135,31 @@ mod tests {
 
     #[test]
     fn a_shape_without_layers_counts_as_one() {
-        let shape = GpuShape { weights: 1000, n_layer: 0, kv_bytes_per_token: 1, n_vocab: 0, n_ctx_train: 0 };
+        let shape = GpuShape { weights: 1000, n_layer: 0, kv_bytes_per_token: 1, ..Default::default() };
         assert_eq!(shape.bytes(10, 999), 1010 + 10 * 8 * 1024);
+    }
+
+    /// What llama.cpp allocated on an RTX 3080 with CUDA, at an 8,192-token
+    /// context: model, KV and compute buffers. The estimate stays above it,
+    /// by at most a few percent.
+    #[test]
+    fn the_estimate_covers_what_cuda_allocated() {
+        let cases = [
+            // llama3.1:8b: 4,403 + 1,024 + 291 MiB.
+            (GpuShape { weights: 4_920_738_944, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 128_256, n_ctx_train: 131_072 }, 5718),
+            // gemma2:9b, whose sliding-window layers get a full-size cache too:
+            // 5,185 + 2 x 1,344 + 551 MiB.
+            (GpuShape { weights: 5_443_143_296, n_layer: 42, kv_bytes_per_token: 344_064, n_vocab: 256_000, n_ctx_train: 8192 }, 8424),
+            // mistral:7b: 4,098 + 1,024 + 124 MiB.
+            (GpuShape { weights: 4_372_811_712, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 32_768, n_ctx_train: 32_768 }, 5246),
+            // qwen2.5:3b: 1,835 + 288 + 321 MiB.
+            (GpuShape { weights: 1_929_903_008, n_layer: 36, kv_bytes_per_token: 36_864, n_vocab: 151_936, n_ctx_train: 32_768 }, 2444),
+        ];
+        for (shape, measured_mib) in cases {
+            let estimate = shape.bytes(8192, 999) / MIB;
+            assert!(estimate >= measured_mib, "{shape:?}: {estimate} < {measured_mib} MiB");
+            assert!(estimate <= measured_mib * 106 / 100, "{shape:?}: {estimate} vs {measured_mib} MiB");
+        }
     }
 
     #[test]
