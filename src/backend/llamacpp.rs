@@ -139,6 +139,19 @@ fn discrete_only(devices: &[llama_cpp_2::LlamaBackendDevice]) -> Option<GpuMemor
     devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(devices))
 }
 
+/// Whether the discrete GPU's driver keeps what doesn't fit in the GPU's
+/// memory in system RAM instead of failing the allocation. NVIDIA's driver
+/// does that for CUDA on Windows (its "sysmem fallback", on by default).
+/// Vulkan fails there, and Linux has no such fallback.
+pub fn discrete_gpu_spills() -> bool {
+    cfg!(target_os = "windows") && cuda_gpu(&llama_cpp_2::list_llama_ggml_backend_devices())
+}
+
+fn cuda_gpu(devices: &[llama_cpp_2::LlamaBackendDevice]) -> bool {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    devices.iter().any(|d| d.device_type == Gpu && d.backend == "CUDA")
+}
+
 /// Read a model's GPU numbers without loading its weights. A vocabulary-only
 /// load gives its vocabulary and its GGUF metadata, but not its
 /// hyperparameters: llama.cpp skips them, and asking such a model for its
@@ -861,6 +874,16 @@ mod tests {
             memory_free: free,
             device_type,
         }
+    }
+
+    #[test]
+    fn only_a_cuda_gpu_counts_as_spilling() {
+        use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
+        let on = |backend: &str, device_type| llama_cpp_2::LlamaBackendDevice { backend: backend.into(), ..device(device_type, 0, 0) };
+        assert!(cuda_gpu(&[on("CPU", Cpu), on("CUDA", Gpu)]));
+        assert!(!cuda_gpu(&[on("CPU", Cpu), on("Vulkan", Gpu)]));
+        assert!(!cuda_gpu(&[on("CUDA", IntegratedGpu)]));
+        assert!(!cuda_gpu(&[]));
     }
 
     #[test]
