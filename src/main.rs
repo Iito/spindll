@@ -141,7 +141,7 @@ enum Commands {
         #[arg(long)]
         kv_scheme: Option<String>,
 
-        /// Concurrent sequence slots per model for batch scheduling (0 = disabled)
+        /// Concurrent sequence slots per model for batch scheduling (0 = disabled). Each slot holds --ctx-size tokens, so the model's KV cache grows with the slots
         #[arg(long, default_value = "0")]
         batch_slots: usize,
 

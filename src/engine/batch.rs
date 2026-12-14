@@ -61,15 +61,17 @@ impl BatchScheduler {
     /// Run the decode loop on the calling thread (blocks forever until the
     /// request channel is dropped).
     ///
+    /// * `slot_ctx` — the context each request gets, as it would without
+    ///   slots.
     /// * `max_sequences` — number of concurrent request slots.
-    /// * `n_ctx` — total context window shared across all sequences.
     pub fn run(
         model: &LlamaModel,
         backend: &LlamaBackend,
-        n_ctx: u32,
+        slot_ctx: u32,
         max_sequences: usize,
         request_rx: mpsc::Receiver<BatchRequest>,
     ) -> anyhow::Result<()> {
+        let n_ctx = batch_context_tokens(slot_ctx, max_sequences)?;
         // One llama.cpp sequence per slot: with the default of one, decode
         // refused every batch holding a second request.
         let ctx_params = LlamaContextParams::default()
@@ -79,6 +81,8 @@ impl BatchScheduler {
         let mut ctx = model
             .new_context(backend, ctx_params)
             .map_err(|e| anyhow::anyhow!("failed to create batch context: {e}"))?;
+        // llama.cpp splits the cache evenly between the sequences.
+        let slot_ctx = ctx.n_ctx() / max_sequences.max(1) as u32;
         let vocab = model.vocab();
 
         let mut slots: HashMap<i32, Slot> = HashMap::new();
@@ -88,7 +92,7 @@ impl BatchScheduler {
             // Block when idle, waiting for the first request.
             if slots.is_empty() {
                 match request_rx.recv() {
-                    Ok(req) => try_accept(&mut slots, &mut free_ids, model, n_ctx, max_sequences, req),
+                    Ok(req) => try_accept(&mut slots, &mut free_ids, model, slot_ctx, req),
                     Err(_) => break, // channel closed — shut down
                 }
             }
@@ -96,7 +100,7 @@ impl BatchScheduler {
             // Drain any additional queued requests into free slots.
             while !free_ids.is_empty() {
                 match request_rx.try_recv() {
-                    Ok(req) => try_accept(&mut slots, &mut free_ids, model, n_ctx, max_sequences, req),
+                    Ok(req) => try_accept(&mut slots, &mut free_ids, model, slot_ctx, req),
                     Err(_) => break,
                 }
             }
@@ -208,13 +212,22 @@ impl BatchScheduler {
     }
 }
 
+/// The tokens a batch context holds: `slot_ctx` for each slot. Before, the
+/// slots split one `--ctx-size` between them, so four slots cut a
+/// 2,021-token prompt that fit a 4,096-token context to 768 tokens.
+fn batch_context_tokens(slot_ctx: u32, slots: usize) -> anyhow::Result<u32> {
+    u32::try_from(slots.max(1))
+        .ok()
+        .and_then(|slots| slot_ctx.checked_mul(slots))
+        .ok_or_else(|| anyhow::anyhow!("{slots} slots of {slot_ctx} tokens don't fit one context"))
+}
+
 /// Tokenize and accept a request into a free slot.
 fn try_accept(
     slots: &mut HashMap<i32, Slot>,
     free_ids: &mut Vec<i32>,
     model: &LlamaModel,
-    n_ctx: u32,
-    max_sequences: usize,
+    slot_ctx: u32,
     req: BatchRequest,
 ) {
     let seq_id = match free_ids.pop() {
@@ -238,12 +251,12 @@ fn try_accept(
         return;
     }
 
-    let per_seq_ctx = n_ctx / max_sequences.max(1) as u32;
+    // A prompt longer than its slot is cut as on the other paths.
     let (tokens, truncated) = super::streaming::truncate_to_fit(
-        tokens, per_seq_ctx, req.params.max_tokens, 5,
+        tokens, slot_ctx, req.params.max_tokens, 5,
     );
     if truncated {
-        tracing::warn!(limit = per_seq_ctx, kept = tokens.len(), "truncating input prompt");
+        tracing::warn!(limit = slot_ctx, kept = tokens.len(), "truncating input prompt");
     }
 
     let base = super::streaming::base_samplers(&req.params);
@@ -288,5 +301,26 @@ fn finish_slot(
         let _ = ctx.clear_kv_cache_seq(Some(seq_id as u32), None, None);
         free_ids.push(seq_id);
         tracing::debug!(seq_id, "sequence slot released");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_slot_gets_the_context_a_request_gets_without_slots() {
+        assert_eq!(batch_context_tokens(4096, 4).unwrap(), 16_384);
+        assert_eq!(batch_context_tokens(2048, 1).unwrap(), 2048);
+    }
+
+    #[test]
+    fn zero_slots_count_as_one() {
+        assert_eq!(batch_context_tokens(2048, 0).unwrap(), 2048);
+    }
+
+    #[test]
+    fn slots_too_large_for_one_context_are_refused() {
+        assert!(batch_context_tokens(u32::MAX / 2, 4).is_err());
     }
 }

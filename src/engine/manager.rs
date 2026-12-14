@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use crate::backend::llamacpp::LlamaCppModel;
 use crate::backend::{BackendLoadParams, BackendModel, InferenceBackend};
 use crate::model_store::registry::ModelFormat;
+use crate::scheduler::budget::ContextRoom;
 
 use super::batch::{BatchEvent, BatchRequest, BatchScheduler};
 use super::kv_cache::KvCache;
@@ -71,6 +72,9 @@ pub struct LoadedModel {
     pub size_bytes: u64,
     /// Memory used by the batch scheduler's GGUF model copy (0 if no scheduler).
     pub scheduler_size_bytes: u64,
+    /// The batch scheduler's slots (0 if no scheduler). Its context holds
+    /// `n_ctx` tokens for each.
+    pub scheduler_slots: usize,
     /// Timestamp of the last inference request (used for LRU eviction).
     pub last_used: RwLock<Instant>,
     /// Number of layers offloaded to GPU.
@@ -134,6 +138,10 @@ pub struct ModelManager {
     /// The batch schedulers' threads, joined when the manager drops (see its
     /// `Drop`).
     batch_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The budget's room for contexts that GGUF requests open beside their
+    /// model's own, kept current as models load and go. None without a
+    /// budget.
+    context_room: Option<Arc<ContextRoom>>,
 }
 
 fn scheduler_weight_bytes(format: &ModelFormat, model_weight: u64, batch_slots: usize) -> u64 {
@@ -151,7 +159,7 @@ fn planned_load_weight_bytes(model_weight: u64, scheduler_weight: u64) -> u64 {
 fn loaded_model_memory_bytes(m: &LoadedModel) -> u64 {
     m.size_bytes
         + m.scheduler_size_bytes
-        + m.model.kv_bytes_per_token() * m.n_ctx as u64
+        + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
 }
 
 /// Bumps `active_requests` for the lifetime of an inference call.
@@ -213,6 +221,7 @@ impl ModelManager {
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
+            context_room: Some(Arc::new(ContextRoom::new(memory_budget))),
         })
     }
 
@@ -236,6 +245,7 @@ impl ModelManager {
             weak_self: OnceLock::new(),
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
+            context_room: (memory_budget > 0).then(|| Arc::new(ContextRoom::new(memory_budget))),
         }
     }
 
@@ -291,6 +301,14 @@ impl ModelManager {
         self.memory_budget
     }
 
+    /// Give the context room what the budget has left after the loaded
+    /// models. Call it with the models' lock released.
+    fn refresh_context_room(&self) {
+        if let Some(room) = &self.context_room {
+            room.set_spare(self.memory_budget.saturating_sub(self.total_loaded_bytes()));
+        }
+    }
+
     /// Evict by (priority, LRU) until `needed` bytes fit. Returns reload specs
     /// for any evicted model with `idle_reload` set; caller arms watchers.
     fn evict_for(&self, needed: u64) -> anyhow::Result<Vec<PendingReload>> {
@@ -324,6 +342,7 @@ impl ModelManager {
 
             tracing::warn!(model = %victim, "evicting model under VRAM pressure");
             let evicted = self.models.write().unwrap().remove(&victim);
+            self.refresh_context_room();
             if let Some(model) = evicted {
                 if let Some(cache) = &self.ram_cache {
                     cache.warm(&victim, &model.file_path);
@@ -454,6 +473,14 @@ impl ModelManager {
         // so the snapshot has to happen here, not inside the backend.
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
         let load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
+        // The scheduler's context holds n_ctx tokens for each slot, so an
+        // n_ctx sized from the budget shares the room left after the weights
+        // between them.
+        let load_budget = if self.batch_slots > 1 && format == ModelFormat::Gguf {
+            file_size + load_budget.saturating_sub(file_size) / self.batch_slots as u64
+        } else {
+            load_budget
+        };
 
         let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
 
@@ -466,8 +493,21 @@ impl ModelManager {
         };
 
         let model = backend.load_model(path, load_params)?;
+        // The batch scheduler makes its context as it starts, n_ctx tokens
+        // for each slot. Make room for all of it now, or refuse the load with
+        // the budget's numbers, rather than fail at the first decode.
+        if self.batch_slots > 0 && model.supports_batching() {
+            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * self.batch_slots as u64;
+            let needed = planned_load_weight_bytes(model.size_bytes(), planned_scheduler_bytes) + context;
+            for spec in self.evict_for(needed)? {
+                self.arm_reload_watcher(spec);
+            }
+        }
         if let Some(llama) = model.as_any().downcast_ref::<LlamaCppModel>() {
             llama.set_prefix_reuse(self.prefix_reuse);
+            if let Some(room) = &self.context_room {
+                llama.set_context_room(room.clone());
+            }
         }
         if self.warm_up {
             let started = Instant::now();
@@ -532,7 +572,8 @@ impl ModelManager {
             None
         };
 
-        let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
+        let scheduler_slots = if batch_tx.is_some() { self.batch_slots } else { 0 };
+        let scheduler_size_bytes = scheduler_weight_bytes(&format, size_bytes, scheduler_slots);
         let loaded = LoadedModel {
             model,
             file_path: path.to_path_buf(),
@@ -540,6 +581,7 @@ impl ModelManager {
             n_ctx_train,
             size_bytes,
             scheduler_size_bytes,
+            scheduler_slots,
             last_used: RwLock::new(Instant::now()),
             gpu_layers: layers,
             requested_gpu_layers: gpu_layers,
@@ -554,6 +596,7 @@ impl ModelManager {
         };
 
         self.models.write().unwrap().insert(name.to_string(), loaded);
+        self.refresh_context_room();
         self.record_activity();
         Ok(())
     }
@@ -594,6 +637,7 @@ impl ModelManager {
             .unwrap()
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("model '{name}' not loaded"))?;
+        self.refresh_context_room();
         if let Some(cache) = &self.ram_cache {
             cache.warm(name, &removed.file_path);
         }
@@ -860,6 +904,7 @@ impl ModelManager {
         let Some(caches) = caches else {
             return llama.generate_fresh(prompt, params, on_token);
         };
+        let _turn = llama.fresh_turn();
         // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
         // hits GGML_ASSERT and crashes on prompts longer than 512 tokens.
         let ctx_params = LlamaContextParams::default()
@@ -1379,6 +1424,57 @@ mod tests {
         assert!(err.contains("--features mlx"), "{err}");
         #[cfg(feature = "mlx")]
         assert!(err.contains("Apple Silicon"), "{err}");
+    }
+
+    /// Loads a [`FakeModel`] that takes batch slots.
+    struct BatchingBackend;
+
+    impl InferenceBackend for BatchingBackend {
+        fn load_model(&self, _path: &Path, _params: BackendLoadParams) -> anyhow::Result<Box<dyn BackendModel>> {
+            Ok(Box::new(Batching(FakeModel)))
+        }
+        fn name(&self) -> &str { "llamacpp" }
+    }
+
+    struct Batching(FakeModel);
+
+    impl BackendModel for Batching {
+        fn generate(
+            &self,
+            prompt: &str,
+            params: &GenerateParams,
+            on_token: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<GenerateResult> {
+            self.0.generate(prompt, params, on_token)
+        }
+        fn apply_chat_template(
+            &self,
+            messages: &[(String, String)],
+            tools: &[ToolSpec],
+            tool_choice: &ToolChoice,
+        ) -> anyhow::Result<String> {
+            self.0.apply_chat_template(messages, tools, tool_choice)
+        }
+        fn n_ctx(&self) -> u32 { self.0.n_ctx() }
+        fn n_ctx_train(&self) -> u32 { self.0.n_ctx_train() }
+        fn size_bytes(&self) -> u64 { self.0.size_bytes() }
+        fn kv_bytes_per_token(&self) -> u64 { self.0.kv_bytes_per_token() }
+        fn supports_batching(&self) -> bool { true }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    #[test]
+    fn a_batch_context_past_the_budget_refuses_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 5_000);
+        mgr.set_batch_slots(4);
+        // The weights fit twice (the scheduler loads its own copy), but not
+        // with 4 slots of 2,048 tokens at a byte each: 8,392 bytes.
+        let err = mgr.load_model("m", &path, None).unwrap_err().to_string();
+        assert!(err.contains("budget is"), "{err}");
+        assert!(!mgr.is_loaded("m"));
     }
 
     /// Counts the warm-ups it's asked for.
