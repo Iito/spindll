@@ -493,6 +493,16 @@ impl ModelManager {
         };
 
         let model = backend.load_model(path, load_params)?;
+        // The batch scheduler makes its context as it starts, n_ctx tokens
+        // for each slot. Make room for all of it now, or refuse the load with
+        // the budget's numbers, rather than fail at the first decode.
+        if self.batch_slots > 0 && model.supports_batching() {
+            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * self.batch_slots as u64;
+            let needed = planned_load_weight_bytes(model.size_bytes(), planned_scheduler_bytes) + context;
+            for spec in self.evict_for(needed)? {
+                self.arm_reload_watcher(spec);
+            }
+        }
         if let Some(llama) = model.as_any().downcast_ref::<LlamaCppModel>() {
             llama.set_prefix_reuse(self.prefix_reuse);
             if let Some(room) = &self.context_room {
@@ -1414,6 +1424,57 @@ mod tests {
         assert!(err.contains("--features mlx"), "{err}");
         #[cfg(feature = "mlx")]
         assert!(err.contains("Apple Silicon"), "{err}");
+    }
+
+    /// Loads a [`FakeModel`] that takes batch slots.
+    struct BatchingBackend;
+
+    impl InferenceBackend for BatchingBackend {
+        fn load_model(&self, _path: &Path, _params: BackendLoadParams) -> anyhow::Result<Box<dyn BackendModel>> {
+            Ok(Box::new(Batching(FakeModel)))
+        }
+        fn name(&self) -> &str { "llamacpp" }
+    }
+
+    struct Batching(FakeModel);
+
+    impl BackendModel for Batching {
+        fn generate(
+            &self,
+            prompt: &str,
+            params: &GenerateParams,
+            on_token: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<GenerateResult> {
+            self.0.generate(prompt, params, on_token)
+        }
+        fn apply_chat_template(
+            &self,
+            messages: &[(String, String)],
+            tools: &[ToolSpec],
+            tool_choice: &ToolChoice,
+        ) -> anyhow::Result<String> {
+            self.0.apply_chat_template(messages, tools, tool_choice)
+        }
+        fn n_ctx(&self) -> u32 { self.0.n_ctx() }
+        fn n_ctx_train(&self) -> u32 { self.0.n_ctx_train() }
+        fn size_bytes(&self) -> u64 { self.0.size_bytes() }
+        fn kv_bytes_per_token(&self) -> u64 { self.0.kv_bytes_per_token() }
+        fn supports_batching(&self) -> bool { true }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    #[test]
+    fn a_batch_context_past_the_budget_refuses_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 5_000);
+        mgr.set_batch_slots(4);
+        // The weights fit twice (the scheduler loads its own copy), but not
+        // with 4 slots of 2,048 tokens at a byte each: 8,392 bytes.
+        let err = mgr.load_model("m", &path, None).unwrap_err().to_string();
+        assert!(err.contains("budget is"), "{err}");
+        assert!(!mgr.is_loaded("m"));
     }
 
     /// Counts the warm-ups it's asked for.
