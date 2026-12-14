@@ -28,6 +28,7 @@ use crate::engine::multimodal::{ContentPart, MultimodalMessage};
 #[cfg(feature = "vision")]
 use crate::engine::token_piece;
 use super::traits::{BackendLoadParams, BackendModel, EmbedResult, InferenceBackend};
+use crate::scheduler::gpu_budget::GpuShape;
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 
@@ -120,6 +121,39 @@ fn sum_gpu_memory(devices: &[llama_cpp_2::LlamaBackendDevice]) -> GpuMemory {
             total: sum.total + d.memory_total as u64,
             free: sum.free + d.memory_free as u64,
         })
+}
+
+/// The memory of the discrete GPUs llama.cpp runs models on, or `None` when
+/// it has none: models then share system RAM with everything else, which the
+/// RAM budget covers. Apple Silicon's GPU counts as a discrete one in
+/// llama.cpp, but its memory is that same RAM.
+pub fn discrete_gpu_memory() -> Option<GpuMemory> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        return None;
+    }
+    discrete_only(&llama_cpp_2::list_llama_ggml_backend_devices())
+}
+
+fn discrete_only(devices: &[llama_cpp_2::LlamaBackendDevice]) -> Option<GpuMemory> {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(devices))
+}
+
+/// Read a model's GPU numbers from its GGUF header and vocabulary, without
+/// its weights. The weights count at their file size: llama.cpp keeps the
+/// token embeddings on the CPU, but a model that ties its output to them
+/// puts a copy of them on the GPU.
+fn read_gpu_shape(path: &Path, mmproj_path: Option<&Path>) -> Option<GpuShape> {
+    let params = LlamaModelParams::default().with_vocab_only(true);
+    let model = LlamaModel::load_from_file(shared_backend(), path, &params).ok()?;
+    let file_size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    Some(GpuShape {
+        weights: file_size(path) + mmproj_path.map_or(0, file_size),
+        n_layer: model.n_layer(),
+        kv_bytes_per_token: kv_bytes_per_token(&model),
+        n_vocab: u32::try_from(model.n_vocab()).unwrap_or(0),
+        n_ctx_train: model.n_ctx_train(),
+    })
 }
 
 /// Pure n_ctx sizing logic, separated from model loading for testability.
@@ -268,6 +302,10 @@ impl InferenceBackend for LlamaCppBackend {
 
     fn name(&self) -> &str {
         "llamacpp"
+    }
+
+    fn gpu_shape(&self, path: &Path, mmproj_path: Option<&Path>) -> Option<GpuShape> {
+        read_gpu_shape(path, mmproj_path)
     }
 }
 
@@ -784,6 +822,26 @@ mod tests {
         assert_eq!(sum_gpu_memory(&laptop), GpuMemory { total: 8 << 30, free: 6 << 30 });
         // The CPU alone: nothing.
         assert_eq!(sum_gpu_memory(&[device(Cpu, 16 * GB, 8 * GB)]), GpuMemory::default());
+    }
+
+    #[test]
+    fn only_a_discrete_gpu_gets_its_own_budget() {
+        use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
+        const GB: usize = 1 << 30;
+        let pc = [device(Cpu, 64 * GB, 40 * GB), device(Gpu, 10 * GB, 9 * GB), device(IntegratedGpu, 32 * GB, 30 * GB)];
+        assert_eq!(discrete_only(&pc), Some(GpuMemory { total: 10 << 30, free: 9 << 30 }));
+        // An integrated GPU runs models in system RAM.
+        let laptop = [device(Cpu, 16 * GB, 8 * GB), device(IntegratedGpu, 8 * GB, 6 * GB)];
+        assert_eq!(discrete_only(&laptop), None);
+        assert_eq!(discrete_only(&[device(Cpu, 16 * GB, 8 * GB)]), None);
+    }
+
+    /// Apple Silicon's GPU is a `Gpu` to llama.cpp, but its memory is system
+    /// RAM, so it keeps the RAM budget.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_silicon_has_no_discrete_gpu() {
+        assert_eq!(discrete_gpu_memory(), None);
     }
 
     // A representative KV-per-token value (Llama-3-8B: 32 layers, 8 kv_heads, 128 head_dim, fp16).
