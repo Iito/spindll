@@ -409,6 +409,15 @@ mod tests {
     }
 
     #[test]
+    fn a_compressor_holding_less_than_it_occupies_counts_two_to_one() {
+        // A reading taken mid-update can show fewer pages compressed than
+        // the compressor occupies, which is no ratio at all.
+        let odd = mib_pages(1024, 2048, 3072, 0, 500, 400);
+        let two_to_one = mib_pages(1024, 2048, 3072, 0, 500, 1000);
+        assert_eq!(bytes_before_swap(&odd, 16_384), bytes_before_swap(&two_to_one, 16_384));
+    }
+
+    #[test]
     fn an_empty_compressor_counts_two_to_one() {
         // Past the free gigabyte each page taken adds one to the compressor:
         // (0.6 * 6144 + 1024) / (0.6 + 1) = 2944 MiB, give or take a page of
