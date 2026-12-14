@@ -52,7 +52,8 @@ struct Args {
     #[arg(long)]
     min_tok_s: Option<f64>,
 
-    /// Run only these groups: store, run, vision, server, mlx, cleanup.
+    /// Run only these groups: store, run, vision, server, mlx, cleanup, and
+    /// gpu, which downloads 8 GB of models and runs only when named.
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
 
@@ -94,7 +95,7 @@ fn run() -> Result<ExitCode> {
     let bin = fs::canonicalize(&bin)?;
 
     let groups: Vec<String> = if args.only.is_empty() {
-        checks::GROUPS.iter().map(|g| g.to_string()).collect()
+        checks::DEFAULT_GROUPS.iter().map(|g| g.to_string()).collect()
     } else {
         for g in &args.only {
             if !checks::GROUPS.contains(&g.as_str()) {
