@@ -44,13 +44,19 @@ pub struct GpuShape {
 /// The smallest context the backends give a model.
 pub const MIN_CTX: u32 = 512;
 
+/// What an automatic context (`--ctx-size 0`) counts as before the model's
+/// room is known. It then grows into what the GPU has left, and a model too
+/// big for the GPU at this size moves layers to the CPU rather than get a
+/// smaller one.
+pub const AUTO_CTX: u32 = 4096;
+
 impl GpuShape {
     /// The context a load asking for `requested` tokens gets, as the llama.cpp
     /// backend resolves it: capped at the trained length, at least
-    /// [`MIN_CTX`]. An automatic one (`0`) counts at its smallest here; it
-    /// gets sized to the room the model finds.
+    /// [`MIN_CTX`]. An automatic one (`0`) counts as [`AUTO_CTX`] here.
     pub fn context(&self, requested: u32) -> u32 {
         let train = if self.n_ctx_train == 0 { u32::MAX } else { self.n_ctx_train };
+        let requested = if requested == 0 { AUTO_CTX } else { requested };
         requested.min(train).max(MIN_CTX)
     }
 
@@ -85,6 +91,25 @@ impl GpuShape {
         } else {
             one.saturating_add(self.weight_bytes(gpu_layers))
         }
+    }
+
+    /// The most of `layers` layers that fit in `room` bytes with an
+    /// `n_ctx`-token context, a batch scheduler's copy of the weights
+    /// included when `scheduler`: `layers` itself when they all fit, 0 when
+    /// not even one does.
+    pub fn layers_that_fit(&self, room: u64, n_ctx: u32, layers: u32, scheduler: bool) -> u32 {
+        let bytes = |layers| {
+            if scheduler {
+                self.bytes_with_scheduler(n_ctx, layers)
+            } else {
+                self.bytes(n_ctx, layers)
+            }
+        };
+        if bytes(layers) <= room {
+            return layers;
+        }
+        let most = layers.min(self.n_layer.max(1));
+        (1..most).rev().find(|&l| bytes(l) <= room).unwrap_or(0)
     }
 
     /// The weights alone, the part of them on the GPU.
@@ -211,10 +236,31 @@ mod tests {
         assert_eq!(QWEN_05B.context(8192), 8192);
         assert_eq!(QWEN_05B.context(131_072), 32_768);
         assert_eq!(QWEN_05B.context(100), 512);
-        // Automatic: the smallest, until the model's room is known.
-        assert_eq!(QWEN_05B.context(0), 512);
+        // Automatic: 4,096 tokens until the model's room is known, or the
+        // trained length when that's shorter.
+        assert_eq!(QWEN_05B.context(0), 4096);
+        assert_eq!(GpuShape { n_ctx_train: 2048, ..QWEN_05B }.context(0), 2048);
         let unknown = GpuShape { n_ctx_train: 0, ..QWEN_05B };
         assert_eq!(unknown.context(131_072), 131_072);
+    }
+
+    #[test]
+    fn a_model_too_big_for_the_room_gets_the_layers_that_fit() {
+        // llama3.1:8b at 8,192 tokens: 32 layers of 147 MiB of weights and
+        // 32 MiB of KV cache each, and 314 MiB of compute buffers.
+        let llama = GpuShape { projector: 0, weights: 4_920_738_944, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 128_256, n_ctx_train: 131_072 };
+        let all = llama.bytes(8192, 999);
+        assert_eq!(llama.layers_that_fit(all, 8192, 999, false), 999);
+        assert_eq!(llama.layers_that_fit(u64::MAX, 8192, 999, false), 999);
+        let fit = llama.layers_that_fit(4096 * MIB, 8192, 999, false);
+        assert_eq!(fit, 21);
+        assert!(llama.bytes(8192, fit) <= 4096 * MIB);
+        assert!(llama.bytes(8192, fit + 1) > 4096 * MIB);
+        // Two copies of the weights with a batch scheduler: fewer layers.
+        assert_eq!(llama.layers_that_fit(4096 * MIB, 8192, 999, true), 11);
+        // Not even one layer next to the compute buffers.
+        assert_eq!(llama.layers_that_fit(300 * MIB, 8192, 999, false), 0);
+        assert_eq!(llama.layers_that_fit(0, 8192, 999, false), 0);
     }
 
     #[test]
