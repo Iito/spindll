@@ -109,7 +109,7 @@ enum Commands {
         #[arg(long)]
         gpu_layers: Option<u32>,
 
-        /// Memory budget for loaded models (e.g. "8G", omit for full live availability)
+        /// Memory budget for loaded models (e.g. "8G", omit for what a model can take before the system swaps)
         #[arg(long)]
         budget: Option<String>,
 
@@ -178,7 +178,7 @@ enum Commands {
         #[arg(long, default_value = "2048")]
         ctx_size: u32,
 
-        /// Memory budget (e.g. "8G", omit=live RAM, "0"=total RAM)
+        /// Memory budget (e.g. "8G", omit=RAM usable without swap, "0"=total RAM)
         #[arg(long)]
         budget: Option<String>,
 

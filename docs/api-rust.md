@@ -131,7 +131,7 @@ pub trait InferenceBackend: Send + Sync {
 `BackendLoadParams` carries:
 - `n_ctx: u32` — requested context size; `0` means auto-resolve to the largest n_ctx that fits weights + KV + compute buffers within `memory_budget`.
 - `n_gpu_layers: Option<u32>` — `None` to auto-detect.
-- `memory_budget: u64` — live availability snapshotted before the load; `0` means unlimited. Backends that auto-size n_ctx use this as the budget ceiling.
+- `memory_budget: u64` — what the machine can spare before it swaps, snapshotted before the load; `0` means unlimited. Backends that auto-size n_ctx use this as the budget ceiling.
 - `mmproj_path: Option<PathBuf>` (with the `vision` feature): the multimodal projector GGUF. `Some` sets up the vision pipeline.
 
 ## ModelStore (pulling)

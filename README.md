@@ -102,7 +102,7 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            [default: "You are a helpful assistant."]
 --max-tokens <N>           Max tokens to generate [default: 512]
 --ctx-size <N>             Context window size [default: 2048]
---budget <SIZE>            Memory budget (e.g. "8G", omit=live RAM, "0"=total RAM)
+--budget <SIZE>            Memory budget (e.g. "8G", omit=RAM usable without swap, "0"=total RAM)
 --kv-cache [<SIZE>]        Enable KV cache for prompt prefixes [default: 2G when enabled]
 --kv-scheme <SCHEME>       Compress MLX models' KV cache, e.g. turbo8v3 [default: f16]
 --image <PATH>             Image to send with the prompt, for vision models
@@ -126,10 +126,11 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            (repeatable), such as the name a reverse proxy sends.
 --ctx-size <N>             Context window size [default: 2048]
 --gpu-layers <N>           GPU layers (omit to auto-detect)
---budget <SIZE>            Memory budget, e.g. "8G". Default: full live availability
-                           (free + inactive + purgeable + speculative on macOS;
-                           sysinfo's available_memory elsewhere). Pass "0" to use
-                           total RAM (trust unified-memory paging).
+--budget <SIZE>            Memory budget, e.g. "8G". Default: what a model can
+                           take before the system starts swapping (on macOS,
+                           counted from the compressor's swap line; the kernel's
+                           available memory elsewhere). Pass "0" to use total
+                           RAM (trust unified-memory paging).
 --kv-cache <SIZE>          Disk KV cache size for prompt prefixes, on by default [default: 2G]
 --no-kv-cache              Turn off the KV cache (disk and in-memory tiers)
 --kv-ram-cache <SIZE>      In-memory KV cache [default: 512M]
