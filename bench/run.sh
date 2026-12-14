@@ -8,14 +8,14 @@
 # Modes:
 #   compare        mlx-engine (lm-studio) vs spindll HTTP + gRPC  [default]
 #   spindll        spindll HTTP + gRPC only
-#   before-after   compare two spindll builds (merge gate)
+#   before-after   compare two spindll builds side by side, in pairs (merge gate)
 #
 # Examples:
 #   bench/run.sh --model mlx-community/Llama-3.2-3B-Instruct-4bit
 #   bench/run.sh --model ... --mode spindll
 #
 # Prerequisites:
-#   cargo build --release --bin bench --features cli
+#   cargo build --release --bin bench --bin bench-pairs --features cli
 #   cargo build --release --bin spindll --features cli,http  (+ mlx on Apple Silicon)
 #   brew install jq
 
@@ -24,6 +24,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BENCH_BIN="$ROOT/target/release/bench"
+PAIRS_BIN="$ROOT/target/release/bench-pairs"
 RESULTS_DIR="$SCRIPT_DIR/results"
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
@@ -54,7 +55,8 @@ HEAD_REF=""
 BASE_BIN=""
 HEAD_BIN=""
 PROTOCOL=http           # http or grpc (before-after only)
-REGRESSION_THRESHOLD=5  # % tok/s drop that triggers exit 1
+PAIRS=20                # base/head request pairs after the warm-ups
+REGRESSION_THRESHOLD=5  # % decode tok/s drop that fails the gate
 
 OUTPUT=""
 PROMPTS=""
@@ -67,6 +69,10 @@ SPINDLL_PID=""
 LMS_MANAGED=false
 WORK=""
 SPINDLL_MANAGED=true
+PAIR_PIDS=""            # the base and head servers of before-after mode
+PAIR_PID=""
+PAIR_HTTP=""
+PAIR_GRPC=""
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -81,6 +87,7 @@ cleanup() {
         kill "$SPINDLL_PID" 2>/dev/null
         wait "$SPINDLL_PID" 2>/dev/null || true
     fi
+    stop_pair_servers
     if $LMS_MANAGED; then
         lms server stop 2>/dev/null || true
     fi
@@ -288,9 +295,9 @@ build_features() {
 # ── Bench runner ──────────────────────────────────────────────────────────────
 
 ensure_bench() {
-    if [[ ! -x "$BENCH_BIN" ]]; then
-        info "building bench binary ..."
-        (cd "$ROOT" && cargo build --release --bin bench --features cli)
+    if [[ ! -x "$BENCH_BIN" || ! -x "$PAIRS_BIN" ]]; then
+        info "building bench binaries ..."
+        (cd "$ROOT" && cargo build --release --bin bench --bin bench-pairs --features cli)
     fi
 }
 
@@ -550,17 +557,86 @@ build_ref() {
     info "built $out_dir/spindll-$label"
 }
 
-bench_one_binary() {
-    local bin="$1" label="$2" phase="$3"
-    info "benchmarking $label via $phase ..."
-    start_spindll "$bin"
-    run_bench "$phase" > "$WORK/$label.json"
-    stop_spindll
+# ── Before / after, in pairs ──────────────────────────────────────────────────
+#
+# Both builds run side by side, and the gate alternates single requests between
+# them: after the warm-ups, each pair sends one request to base and one to
+# head, back to back, in an order a seeded coin picks. Heat, other programs and
+# the time of day then reach both builds alike. Run one after the other, as
+# this mode did before, they passed for a difference between the builds.
+# bench-pairs (src/bin/bench_pairs.rs) judges the pairs.
+
+# Start one build of the pair on the first free ports at or above the given
+# ones. Sets PAIR_PID, PAIR_HTTP and PAIR_GRPC.
+start_pair_server() {
+    local bin="$1" label="$2"
+    PAIR_HTTP="$(next_free_local_port "$3")"
+    PAIR_GRPC="$(next_free_local_port "$4")"
+    if [[ "$PAIR_GRPC" == "$PAIR_HTTP" ]]; then
+        PAIR_GRPC="$(next_free_local_port "$((PAIR_GRPC + 1))")"
+    fi
+    info "starting $label: $bin serve --port $PAIR_GRPC --http-port $PAIR_HTTP"
+    "$bin" serve --port "$PAIR_GRPC" --http-port "$PAIR_HTTP" >"$WORK/spindll-$label.log" 2>&1 &
+    PAIR_PID=$!
+    PAIR_PIDS="$PAIR_PIDS $PAIR_PID"
+    wait_http "http://localhost:$PAIR_HTTP" "$label" 60 \
+        || die "$label did not start: $(tail -n 3 "$WORK/spindll-$label.log")"
+}
+
+stop_pair_servers() {
+    local pid
+    for pid in $PAIR_PIDS; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    PAIR_PIDS=""
+}
+
+# The prompt for pair N: the Nth of --prompts, cycling. Empty without
+# --prompts, which leaves the bench client's first built-in prompt.
+pair_prompt() {
+    [[ -n "$PROMPTS" ]] || return 0
+    local count
+    count="$(printf '%s' "$PROMPTS" | awk -F, '{print NF}')"
+    printf '%s' "$PROMPTS" | cut -d, -f"$(( ($1 - 1) % count + 1 ))"
+}
+
+# Requests to one build of the pair, the bench client's JSON on stdout.
+bench_pair_side() {
+    local url="$1" grpc_port="$2" runs="$3" warmup="$4" prompts="$5"
+    local cmd=(
+        "$BENCH_BIN"
+        --phase "spin-$PROTOCOL"
+        --model "$MODEL"
+        --runs "$runs"
+        --warmup "$warmup"
+        --max-tokens "$MAX_TOKENS"
+        --temperature "$TEMPERATURE"
+        --top-p "$TOP_P"
+        --top-k "$TOP_K"
+        --seed "$SEED"
+        --url-spin "$url"
+        --grpc-host localhost
+        --grpc-port "$grpc_port"
+        --json
+    )
+    [[ -n "$prompts" ]] && cmd+=(--prompts "$prompts")
+    "${cmd[@]}" 2>>"$WORK/bench.log"
+}
+
+# A run with no tokens: a server that can't load the model still answers 200
+# and puts the error in the stream, which the bench client doesn't show. Ask
+# it once more and show what it says.
+no_reply() {
+    local side="$1" url="$2" answer
+    answer="$(jq -n --arg m "$MODEL" '{model: $m, messages: [{role: "user", content: "Say hello."}], max_tokens: 8}' \
+        | curl -s --max-time 60 "$url/v1/chat/completions" -H 'Content-Type: application/json' -d @- \
+        | head -c 400 || true)"
+    die "$side sent no tokens; asked again, it answered: $answer"
 }
 
 mode_before_after() {
     local bin_base="" bin_head=""
-    local phase="spin-$PROTOCOL"
 
     # Resolve binaries: explicit paths take priority over git refs
     if [[ -n "$BASE_BIN" ]]; then
@@ -588,57 +664,72 @@ mode_before_after() {
     fi
 
     sep
-    info "Phase 1/2 -- base"
-    bench_one_binary "$bin_base" "base" "$phase"
-    cooldown
+    start_pair_server "$bin_base" base "$HTTP_PORT" "$SPIN_PORT"
+    local base_url="http://localhost:$PAIR_HTTP" base_grpc="$PAIR_GRPC"
+    start_pair_server "$bin_head" head "$((PAIR_HTTP + 1))" "$((PAIR_GRPC + 1))"
+    local head_url="http://localhost:$PAIR_HTTP" head_grpc="$PAIR_GRPC"
 
     sep
-    info "Phase 2/2 -- head"
-    bench_one_binary "$bin_head" "head" "$phase"
-
-    # Rename engine labels to base/head for the report
-    jq --arg bl "base ($phase)" '.engines[0].engine = $bl' "$WORK/base.json" > "$WORK/base-labeled.json"
-    jq --arg hl "head ($phase)" '.engines[0].engine = $hl' "$WORK/head.json" > "$WORK/head-labeled.json"
-    jq -s '{engines: [.[].engines[]]}' \
-        "$WORK/base-labeled.json" "$WORK/head-labeled.json" > "$WORK/merged.json"
-
-    local base_label="base ($phase)"
-    local head_label="head ($phase)"
-    local pairs
-    pairs="$(printf '[["head (%s)","base (%s)"]]' "$phase" "$phase")"
-
-    local extra=""
-    [[ -n "$BASE_REF" ]] && extra="**Base:** \`$BASE_REF\`  "
-    [[ -n "$HEAD_REF" ]] && extra="${extra}**Head:** \`$HEAD_REF\`  "
-    [[ -n "$BASE_BIN" ]] && extra="**Base bin:** \`$BASE_BIN\`  "
-    [[ -n "$HEAD_BIN" ]] && extra="${extra}**Head bin:** \`$HEAD_BIN\`  "
+    info "warming up: $WARMUP runs on each build ..."
+    bench_pair_side "$base_url" "$base_grpc" 0 "$WARMUP" "$PROMPTS" >/dev/null \
+        || die "base warm-up failed: $(tail -n 3 "$WORK/bench.log")"
+    bench_pair_side "$head_url" "$head_grpc" 0 "$WARMUP" "$PROMPTS" >/dev/null \
+        || die "head warm-up failed: $(tail -n 3 "$WORK/bench.log")"
 
     local out="${OUTPUT:-$RESULTS_DIR/$(date +%Y-%m-%d)_before-after_$(slug "$MODEL").md}"
-    generate_report "$WORK/merged.json" "$out" "Before / After Benchmark" "$pairs" "$extra"
-    write_text_file "$WORK/merged.json" "${out%.md}"
+    local runs_file="${out%.md}.jsonl"
+    mkdir -p "$(dirname "$out")"
+    : >"$runs_file"
 
-    # Regression check
-    local tps_base tps_head delta
-    tps_base="$(jq '[.engines[0].runs[].tok_per_sec] | add / length' "$WORK/merged.json")"
-    tps_head="$(jq '[.engines[1].runs[].tok_per_sec] | add / length' "$WORK/merged.json")"
-    delta="$(echo "$tps_head $tps_base" | awk '{if($2>0) printf "%.1f", ($1-$2)/$2*100; else print "0"}')"
+    RANDOM="$SEED"
+    local k side first second position url grpc prompt
+    for ((k = 1; k <= PAIRS; k++)); do
+        if ((RANDOM % 2)); then first=head second=base; else first=base second=head; fi
+        prompt="$(pair_prompt "$k")"
+        position=0
+        for side in "$first" "$second"; do
+            position=$((position + 1))
+            if [[ "$side" == base ]]; then url="$base_url" grpc="$base_grpc"; else url="$head_url" grpc="$head_grpc"; fi
+            bench_pair_side "$url" "$grpc" 1 0 "$prompt" \
+                | jq -c --argjson pair "$k" --arg side "$side" --argjson position "$position" \
+                    '.engines[0].runs[0] + {pair: $pair, side: $side, position: $position}' >>"$runs_file" \
+                || die "pair $k, $side failed: $(tail -n 3 "$WORK/bench.log")"
+            tail -n 1 "$runs_file" | jq -e '.completion_tokens > 0' >/dev/null || no_reply "$side" "$url"
+        done
+        info "pair $k/$PAIRS: $(tail -n 2 "$runs_file" \
+            | jq -rs 'map("\(.side) \((.tok_per_sec * 10 | round) / 10) tok/s") | join(", ")')"
+    done
+    stop_pair_servers
+
+    local analysis verdict=0
+    analysis="$("$PAIRS_BIN" "$runs_file" --threshold "$REGRESSION_THRESHOLD" --seed "$SEED")" || verdict=$?
+    ((verdict <= 2)) || die "bench-pairs could not read the runs in $runs_file"
+
+    local prompt_line="the bench client's first built-in prompt"
+    [[ -n "$PROMPTS" ]] && prompt_line="--prompts, one a pair in turn"
+    {
+        printf '# Before / After Benchmark\n\n'
+        printf '**Date:** %s  \n' "$(date '+%Y-%m-%d %H:%M')"
+        printf '**Model:** `%s` over %s  \n' "$MODEL" "$PROTOCOL"
+        if [[ -n "$BASE_BIN" ]]; then printf '**Base bin:** `%s`  \n' "$BASE_BIN"; else printf '**Base:** `%s`  \n' "$BASE_REF"; fi
+        if [[ -n "$HEAD_BIN" ]]; then
+            printf '**Head bin:** `%s`  \n' "$HEAD_BIN"
+        elif [[ -n "$HEAD_REF" ]]; then
+            printf '**Head:** `%s`  \n' "$HEAD_REF"
+        else
+            printf '**Head bin:** `%s`  \n' "$bin_head"
+        fi
+        printf '**Workload:** %s, up to %s tokens, temperature %s, seed %s, %s warm-up runs on each build  \n' \
+            "$prompt_line" "$MAX_TOKENS" "$TEMPERATURE" "$SEED" "$WARMUP"
+        printf '**Runs:** `%s`, every request with its reply\n\n' "$(basename "$runs_file")"
+        printf '%s\n' "$analysis"
+    } >"$out"
 
     echo
     sep
-    info "base tok/s mean: $tps_base"
-    info "head tok/s mean: $tps_head"
-    info "delta: ${delta}%"
-
-    # Check for regression beyond threshold
-    local regressed
-    regressed="$(echo "$delta $REGRESSION_THRESHOLD" | awk '{print ($1 < -$2) ? "yes" : "no"}')"
-    if [[ "$regressed" == "yes" ]]; then
-        echo
-        info "REGRESSION: tok/s dropped ${delta}% (threshold: -${REGRESSION_THRESHOLD}%)"
-        exit 1
-    else
-        info "PASS: no regression detected"
-    fi
+    printf '%s\n' "$analysis" | tail -n 1 | sed -e 's/\*\*//g' -e 's/^/  /'
+    info "report: $out"
+    ((verdict == 0)) || exit "$verdict"
 }
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -650,7 +741,7 @@ Usage: bench/run.sh --model MODEL [options]
 Modes:
   --mode compare        mlx-engine vs spindll (default)
   --mode spindll        spindll HTTP + gRPC only
-  --mode before-after   compare two spindll builds (merge gate)
+  --mode before-after   compare two spindll builds side by side, in pairs (merge gate)
 
 Required:
   --model MODEL         model name sent to all engines
@@ -661,7 +752,12 @@ Before/after options (--mode before-after):
   --base-bin PATH       pre-built baseline binary (skips build, overrides --base-ref)
   --head-bin PATH       pre-built candidate binary (skips build, overrides --head-ref)
   --protocol PROTO      http or grpc (default: http)
-  --threshold N         tok/s regression % that triggers exit 1 (default: 5)
+  --pairs N             base/head request pairs after the warm-ups (default: 20)
+  --threshold N         decode tok/s drop, in %, that fails the gate (default: 5)
+
+  Both builds run at once, so the model must fit in memory twice. Exit code:
+  0 pass, 1 regression (a drop past --threshold whose 95% interval is below
+  zero), 2 rerun (the machine changed while the gate ran).
 
 Engine:
   --spindll-bin PATH    spindll binary (default: target/release/spindll)
@@ -673,8 +769,8 @@ Engine:
   --spin-port PORT      spindll gRPC serve port (default: 50051)
 
 Workload:
-  --runs N              measured runs per engine (default: 10)
-  --warmup N            warmup runs discarded (default: 3)
+  --runs N              measured runs per engine, compare and spindll modes (default: 10)
+  --warmup N            warmup runs discarded, per engine or build (default: 3)
   --max-tokens N        max completion tokens (default: 200)
   --temperature F       sampling temperature (default: 0.0)
   --top-p F             nucleus sampling (default: 0.95)
@@ -725,6 +821,7 @@ parse_args() {
             --base-bin)    BASE_BIN="$2";    shift 2;;
             --head-bin)    HEAD_BIN="$2";    shift 2;;
             --protocol)    PROTOCOL="$2";    shift 2;;
+            --pairs)       PAIRS="$2";       shift 2;;
             --threshold)   REGRESSION_THRESHOLD="$2"; shift 2;;
             --output)      OUTPUT="$2";      shift 2;;
             -h|--help)     usage;;
@@ -732,6 +829,9 @@ parse_args() {
         esac
     done
     [[ -n "$MODEL" ]] || die "--model is required (try --help)"
+    if ! [[ "$PAIRS" =~ ^[0-9]+$ ]] || ((PAIRS < 6)); then
+        die "--pairs must be 6 or more: the gate compares the first half of the pairs with the second"
+    fi
 
     # Keep localhost defaults in sync with port overrides, but do not
     # overwrite explicitly provided benchmark endpoints.
@@ -759,8 +859,12 @@ main() {
     echo
     echo "  model:    $MODEL"
     echo "  mode:     $MODE"
-    echo "  runs:     $RUNS (+ $WARMUP warmup)"
-    echo "  cooldown: ${COOLDOWN}s between phases"
+    if [[ "$MODE" == "before-after" ]]; then
+        echo "  pairs:    $PAIRS (+ $WARMUP warmup runs on each build)"
+    else
+        echo "  runs:     $RUNS (+ $WARMUP warmup)"
+        echo "  cooldown: ${COOLDOWN}s between phases"
+    fi
     sep
 
     if [[ "$MODE" == "compare" ]]; then
