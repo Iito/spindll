@@ -27,8 +27,10 @@ const SCRATCH_PER_TOKEN: u64 = 8 * 1024;
 /// The numbers that set a model's size on the GPU.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuShape {
-    /// Bytes of weights: the model file, and a vision projector's.
+    /// Bytes of weights: the model file, every part of a split one.
     pub weights: u64,
+    /// Bytes of a vision projector, which llama.cpp keeps on the GPU too.
+    pub projector: u64,
     /// Repeating layers, the ones `gpu_layers` counts.
     pub n_layer: u32,
     /// KV cache bytes per token of context, all layers together.
@@ -63,13 +65,40 @@ impl GpuShape {
         if gpu_layers == 0 {
             return 0;
         }
-        let n_layer = u64::from(self.n_layer.max(1));
-        let on_gpu = u64::from(gpu_layers).min(n_layer);
         let layers = self
             .weights
             .saturating_add(self.kv_bytes_per_token.saturating_mul(n_ctx.into()));
-        let share = u128::from(layers) * u128::from(on_gpu) / u128::from(n_layer);
-        (share as u64).saturating_add(self.compute_bytes(n_ctx))
+        self.share(layers, gpu_layers)
+            .saturating_add(self.projector)
+            .saturating_add(self.compute_bytes(n_ctx))
+    }
+
+    /// [`Self::bytes`] with a batch scheduler next to the model. The
+    /// scheduler loads its own copy of the weights and runs text requests in
+    /// its own context, so the first copy needs a context only for image
+    /// requests: a vision model holds two.
+    pub fn bytes_with_scheduler(&self, n_ctx: u32, gpu_layers: u32) -> u64 {
+        let one = self.bytes(n_ctx, gpu_layers);
+        if gpu_layers == 0 {
+            0
+        } else if self.projector > 0 {
+            one.saturating_mul(2).saturating_sub(self.projector)
+        } else {
+            one.saturating_add(self.weight_bytes(gpu_layers))
+        }
+    }
+
+    /// The weights alone, the part of them on the GPU.
+    pub fn weight_bytes(&self, gpu_layers: u32) -> u64 {
+        self.share(self.weights, gpu_layers)
+    }
+
+    /// The part of `bytes`, spread evenly over the layers, that `gpu_layers`
+    /// of them hold.
+    fn share(&self, bytes: u64, gpu_layers: u32) -> u64 {
+        let n_layer = u64::from(self.n_layer.max(1));
+        let on_gpu = u64::from(gpu_layers).min(n_layer);
+        (u128::from(bytes) * u128::from(on_gpu) / u128::from(n_layer)) as u64
     }
 
     /// llama.cpp's compute buffer: logits for a full micro-batch, and
@@ -101,6 +130,7 @@ mod tests {
     // tokens of context.
     const QWEN_05B: GpuShape = GpuShape {
         weights: 397_807_936,
+        projector: 0,
         n_layer: 24,
         kv_bytes_per_token: 12 * 1024,
         n_vocab: 151_936,
@@ -146,20 +176,35 @@ mod tests {
     fn the_estimate_covers_what_cuda_allocated() {
         let cases = [
             // llama3.1:8b: 4,403 + 1,024 + 291 MiB.
-            (GpuShape { weights: 4_920_738_944, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 128_256, n_ctx_train: 131_072 }, 5718),
+            (GpuShape { projector: 0, weights: 4_920_738_944, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 128_256, n_ctx_train: 131_072 }, 5718),
             // gemma2:9b, whose sliding-window layers get a full-size cache too:
             // 5,185 + 2 x 1,344 + 551 MiB.
-            (GpuShape { weights: 5_443_143_296, n_layer: 42, kv_bytes_per_token: 344_064, n_vocab: 256_000, n_ctx_train: 8192 }, 8424),
+            (GpuShape { projector: 0, weights: 5_443_143_296, n_layer: 42, kv_bytes_per_token: 344_064, n_vocab: 256_000, n_ctx_train: 8192 }, 8424),
             // mistral:7b: 4,098 + 1,024 + 124 MiB.
-            (GpuShape { weights: 4_372_811_712, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 32_768, n_ctx_train: 32_768 }, 5246),
+            (GpuShape { projector: 0, weights: 4_372_811_712, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 32_768, n_ctx_train: 32_768 }, 5246),
             // qwen2.5:3b: 1,835 + 288 + 321 MiB.
-            (GpuShape { weights: 1_929_903_008, n_layer: 36, kv_bytes_per_token: 36_864, n_vocab: 151_936, n_ctx_train: 32_768 }, 2444),
+            (GpuShape { projector: 0, weights: 1_929_903_008, n_layer: 36, kv_bytes_per_token: 36_864, n_vocab: 151_936, n_ctx_train: 32_768 }, 2444),
         ];
         for (shape, measured_mib) in cases {
             let estimate = shape.bytes(8192, 999) / MIB;
             assert!(estimate >= measured_mib, "{shape:?}: {estimate} < {measured_mib} MiB");
             assert!(estimate <= measured_mib * 106 / 100, "{shape:?}: {estimate} vs {measured_mib} MiB");
         }
+    }
+
+    #[test]
+    fn a_batch_scheduler_adds_a_copy_of_the_weights_not_a_context() {
+        assert_eq!(
+            QWEN_05B.bytes_with_scheduler(8192, 999),
+            QWEN_05B.bytes(8192, 999) + QWEN_05B.weights
+        );
+        // Image requests run on the first copy, in a context of their own.
+        let vision = GpuShape { projector: 100 * MIB, ..QWEN_05B };
+        assert_eq!(
+            vision.bytes_with_scheduler(8192, 999),
+            2 * vision.bytes(8192, 999) - 100 * MIB
+        );
+        assert_eq!(QWEN_05B.bytes_with_scheduler(8192, 0), 0);
     }
 
     #[test]

@@ -611,7 +611,7 @@ impl ModelManager {
         let mmproj = mmproj_path.as_deref();
         #[cfg(not(feature = "vision"))]
         let mmproj: Option<&Path> = None;
-        let gpu_copies = if planned_scheduler_bytes > 0 { 2 } else { 1 };
+        let scheduler = planned_scheduler_bytes > 0;
         let gpu_shape = match &self.gpu {
             Some(_) if layers > 0 => backend.gpu_shape(path, mmproj),
             _ => None,
@@ -619,7 +619,11 @@ impl ModelManager {
         let gpu_room = match (&self.gpu, gpu_shape) {
             (Some(gpu), Some(shape)) => {
                 let n_ctx = shape.context(self.default_n_ctx);
-                let needed = shape.bytes(n_ctx, layers).saturating_mul(gpu_copies);
+                let needed = if scheduler {
+                    shape.bytes_with_scheduler(n_ctx, layers)
+                } else {
+                    shape.bytes(n_ctx, layers)
+                };
                 Some(self.make_room_on_gpu(gpu, name, needed, n_ctx, &mut pending_reloads))
             }
             _ => None,
@@ -637,9 +641,14 @@ impl ModelManager {
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
         let mut load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
         if let (Some(shape), Some(room)) = (gpu_shape, gpu_room) {
-            // An auto-sized context fills what is left of the GPU, not of RAM.
-            let for_one = (room / gpu_copies).saturating_sub(shape.logits_bytes());
-            load_budget = load_budget.min(for_one.max(1));
+            // An auto-sized context fills what is left of the GPU, not of RAM,
+            // after the scheduler's copy of the weights and the projector.
+            let second_copy = if scheduler { shape.weight_bytes(layers) } else { 0 };
+            let for_context = room
+                .saturating_sub(second_copy)
+                .saturating_sub(shape.projector)
+                .saturating_sub(shape.logits_bytes());
+            load_budget = load_budget.min(for_context.max(1));
         }
 
         let load_params = BackendLoadParams {
@@ -718,8 +727,9 @@ impl ModelManager {
         };
 
         let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
-        let gpu_bytes = gpu_shape.map_or(0, |shape| {
-            shape.bytes(n_ctx, layers) * if batch_tx.is_some() { 2 } else { 1 }
+        let gpu_bytes = gpu_shape.map_or(0, |shape| match batch_tx {
+            Some(_) => shape.bytes_with_scheduler(n_ctx, layers),
+            None => shape.bytes(n_ctx, layers),
         });
         if gpu_bytes > 0 {
             tracing::info!(name, n_ctx, gpu_mib = gpu_bytes >> 20, "model counted against the GPU's memory");

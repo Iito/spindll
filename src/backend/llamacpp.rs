@@ -166,7 +166,8 @@ fn read_gpu_shape(path: &Path, mmproj_path: Option<&Path>) -> Option<GpuShape> {
     );
     let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
     Some(GpuShape {
-        weights: gguf_bytes(path) + mmproj_path.map_or(0, gguf_bytes),
+        weights: gguf_bytes(path),
+        projector: mmproj_path.map_or(0, gguf_bytes),
         n_layer: small(n_layer),
         kv_bytes_per_token,
         n_vocab: u32::try_from(model.n_vocab()).unwrap_or(0),
