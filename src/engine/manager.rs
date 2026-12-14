@@ -432,9 +432,13 @@ impl ModelManager {
                 .map(|(n, m)| (n.clone(), m.gpu_bytes, m.priority, *m.last_used.read().unwrap()))
                 .collect()
         };
-        let advice = "Put fewer of its layers on the GPU (gpu_layers, or --gpu-layers) or give it a smaller context.";
+        let advice = "Put fewer of its layers on the GPU (--gpu-layers) or give it a smaller context (--ctx-size).";
 
         let mem = (gpu.probe)();
+        if mem.total == 0 {
+            // The GPU stopped reporting its memory: nothing to budget against.
+            return Ok(u64::MAX);
+        }
         let others = {
             let mut others = gpu.others.lock().unwrap();
             // With none of its models there, all of the GPU's used memory is
@@ -2577,7 +2581,7 @@ mod gpu_budget_tests {
         }
         fn name(&self) -> &str { "llamacpp" }
         fn gpu_shape(&self, path: &Path, _mmproj_path: Option<&Path>) -> Option<GpuShape> {
-            Some(GpuShape { weights: self.weights_of(path), n_layer: 10, kv_bytes_per_token: 0, n_vocab: 0, n_ctx_train: 4096 })
+            Some(GpuShape { weights: self.weights_of(path), n_layer: 10, n_ctx_train: 4096, ..Default::default() })
         }
     }
 
