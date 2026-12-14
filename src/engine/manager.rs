@@ -26,7 +26,8 @@ use super::ram_cache::RamCache;
 use super::streaming::{ExactCaches, GenerateParams, GenerateResult, generate_streaming_exact};
 use super::tools::{ToolChoice, ToolSpec};
 
-/// Eviction tier. Low evicts first, LRU tiebreak within tier.
+/// Eviction tier. Low evicts first, LRU tiebreak within tier. A load never
+/// evicts a model of a higher tier than its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvictionPriority {
     Low,
@@ -41,6 +42,26 @@ impl EvictionPriority {
             Self::Low => 0,
             Self::Normal => 1,
             Self::High => 2,
+        }
+    }
+
+    /// Whether a load of this priority may evict a model of `other`: one of
+    /// the same priority or lower.
+    fn may_evict(self, other: Self) -> bool {
+        other.evict_order() <= self.evict_order()
+    }
+}
+
+impl std::str::FromStr for EvictionPriority {
+    type Err = String;
+
+    /// `low`, `normal` or `high`, in any case.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "normal" => Ok(Self::Normal),
+            "high" => Ok(Self::High),
+            _ => Err(format!("unknown priority {s:?}: use low, normal or high")),
         }
     }
 }
@@ -158,6 +179,8 @@ impl GpuBudget {
 /// What a load asks of the discrete GPU.
 struct GpuAsk {
     shape: GpuShape,
+    /// The model's priority: it evicts no model of a higher one.
+    priority: EvictionPriority,
     /// The context the model is counted with.
     n_ctx: u32,
     /// A batch scheduler's copy of the weights comes too.
@@ -419,13 +442,39 @@ impl ModelManager {
         self.memory_budget
     }
 
-    /// Evict by (priority, LRU) until `needed` bytes fit. Returns reload specs
-    /// for any evicted model with `idle_reload` set; caller arms watchers.
-    fn evict_for(&self, needed: u64) -> anyhow::Result<Vec<PendingReload>> {
+    /// Evict by (priority, LRU) until `needed` bytes fit, sparing models of
+    /// a higher priority than `priority`: a load that can't fit next to those
+    /// fails before evicting anything. Returns reload specs for any evicted
+    /// model with `idle_reload` set; caller arms watchers.
+    fn evict_for(&self, needed: u64, priority: EvictionPriority) -> anyhow::Result<Vec<PendingReload>> {
         let mut pending = Vec::new();
         let budget = self.effective_budget();
         if budget == 0 {
             return Ok(pending);
+        }
+        const GB: f64 = 1_073_741_824.0;
+
+        {
+            let models = self.models.read().unwrap();
+            let mut kept: Vec<&str> = models
+                .iter()
+                .filter(|(_, m)| !priority.may_evict(m.priority))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let kept_bytes: u64 = kept.iter().map(|name| loaded_model_memory_bytes(&models[*name])).sum();
+            if kept_bytes + needed > budget {
+                if kept.is_empty() {
+                    anyhow::bail!("model needs {:.1} GB but budget is {:.1} GB", needed as f64 / GB, budget as f64 / GB);
+                }
+                kept.sort_unstable();
+                anyhow::bail!(
+                    "model needs {:.1} GB, more than the {:.1} GB the {:.1} GB budget has left next to models of higher priority, which a load doesn't evict ({})",
+                    needed as f64 / GB,
+                    budget.saturating_sub(kept_bytes) as f64 / GB,
+                    budget as f64 / GB,
+                    kept.join(", "),
+                );
+            }
         }
 
         loop {
@@ -436,16 +485,14 @@ impl ModelManager {
 
             let victim = {
                 let models = self.models.read().unwrap();
-                if models.is_empty() {
-                    anyhow::bail!(
-                        "model needs {:.1} GB but budget is {:.1} GB",
-                        needed as f64 / 1_073_741_824.0,
-                        budget as f64 / 1_073_741_824.0
-                    );
-                }
-                pick_evict_victim(models.iter().map(|(name, m)| (name.as_str(), m.priority, m.last_use())))
-                .map(|s| s.to_string())
-                .unwrap()
+                pick_evict_victim(
+                    models
+                        .iter()
+                        .filter(|(_, m)| priority.may_evict(m.priority))
+                        .map(|(name, m)| (name.as_str(), m.priority, m.last_use())),
+                )
+                .map(str::to_string)
+                .expect("models of higher priority leave room for this one")
             };
 
             tracing::warn!(model = %victim, "evicting model under VRAM pressure");
@@ -534,19 +581,38 @@ impl ModelManager {
             *others
         };
         let room = mem.total.saturating_sub(others).saturating_sub(gpu_budget::MARGIN);
-        let has = format!(
-            "the {} the GPU has for models ({} in all, {} of it used by other programs)",
-            gigabytes(room),
-            gigabytes(mem.total),
-            gigabytes(others),
-        );
-        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room, &has, gpu.spills);
+        let residents = on_gpu(&self.models.read().unwrap());
+        // Models of a higher priority stay: this one gets what they leave, and
+        // never spills into theirs.
+        let mut kept: Vec<&str> = residents
+            .iter()
+            .filter(|r| !ask.priority.may_evict(r.2))
+            .map(|r| r.0.as_str())
+            .collect();
+        kept.sort_unstable();
+        let kept_bytes: u64 = residents.iter().filter(|r| !ask.priority.may_evict(r.2)).map(|r| r.1).sum();
+        let has = if kept.is_empty() {
+            format!(
+                "the {} the GPU has for models ({} in all, {} of it used by other programs)",
+                gigabytes(room),
+                gigabytes(mem.total),
+                gigabytes(others),
+            )
+        } else {
+            format!(
+                "the {} the GPU has left next to models of higher priority ({})",
+                gigabytes(room.saturating_sub(kept_bytes)),
+                kept.join(", "),
+            )
+        };
+        let spills = gpu.spills && kept.is_empty();
+        let (mut layers, mut over) = fit_on_gpu(name, ask, ask.layers, room.saturating_sub(kept_bytes), &has, spills);
         let needed = ask.bytes(layers);
 
-        let residents = on_gpu(&self.models.read().unwrap());
         let victims: Vec<String> = gpu_evictions(
             room,
             needed,
+            ask.priority,
             residents.iter().map(|(n, b, p, t)| (n.as_str(), *b, *p, *t)),
         )
         .into_iter()
@@ -567,10 +633,15 @@ impl ModelManager {
                 return GpuPlace { layers, room: room.saturating_sub(used).min(free), over };
             }
             let residents = on_gpu(&self.models.read().unwrap());
-            let victim = pick_evict_victim(residents.iter().map(|(n, _, p, t)| (n.as_str(), *p, *t)))
-                .map(str::to_string);
+            let victim = pick_evict_victim(
+                residents
+                    .iter()
+                    .filter(|r| ask.priority.may_evict(r.2))
+                    .map(|(n, _, p, t)| (n.as_str(), *p, *t)),
+            )
+            .map(str::to_string);
             let Some(victim) = victim else {
-                if needed > room {
+                if needed > room.saturating_sub(kept_bytes) {
                     // Bigger than the GPU, and loading whole: `over` says so
                     // already.
                     return GpuPlace { layers, room: free, over };
@@ -580,7 +651,7 @@ impl ModelManager {
                     "the {} free for models with no other model of spindll's on the GPU (other programs use the rest)",
                     gigabytes(free),
                 );
-                (layers, over) = fit_on_gpu(name, ask, layers, free, &has, gpu.spills);
+                (layers, over) = fit_on_gpu(name, ask, layers, free, &has, spills);
                 return GpuPlace { layers, room: free, over };
             };
             tracing::warn!(model = %victim, loading = name, free, "evicting model: other programs hold more of the GPU");
@@ -693,6 +764,7 @@ impl ModelManager {
         let planned_scheduler_bytes = scheduler_weight_bytes(&format, file_size, self.batch_slots);
         let mut pending_reloads = self.evict_for(
             planned_load_weight_bytes(file_size, planned_scheduler_bytes),
+            priority,
         )?;
 
         let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
@@ -707,6 +779,7 @@ impl ModelManager {
         let gpu_ask = match &self.gpu {
             Some(_) if layers > 0 => backend.gpu_shape(path, mmproj).map(|shape| GpuAsk {
                 shape,
+                priority,
                 n_ctx: shape.context(self.default_n_ctx),
                 scheduler,
                 layers,
@@ -1486,18 +1559,19 @@ fn fit_on_gpu(name: &str, ask: &GpuAsk, layers: u32, room: u64, has: &str, spill
 }
 
 /// Which models leave the GPU, in eviction order, for `needed` more bytes to
-/// fit in `room` next to the rest. Each resident is (name, bytes on the GPU,
-/// priority, last used).
+/// fit in `room` next to the rest, for a load of `priority`: none of a higher
+/// one. Each resident is (name, bytes on the GPU, priority, last used).
 fn gpu_evictions<'a>(
     room: u64,
     needed: u64,
+    priority: EvictionPriority,
     residents: impl IntoIterator<Item = (&'a str, u64, EvictionPriority, Instant)>,
 ) -> Vec<&'a str> {
     let mut left: Vec<_> = residents.into_iter().collect();
     let mut used: u64 = left.iter().map(|r| r.1).sum();
     let mut out = Vec::new();
     while used.saturating_add(needed) > room {
-        let Some(victim) = pick_evict_victim(left.iter().map(|r| (r.0, r.2, r.3))) else {
+        let Some(victim) = pick_evict_victim(left.iter().filter(|r| priority.may_evict(r.2)).map(|r| (r.0, r.2, r.3))) else {
             break;
         };
         let i = left.iter().position(|r| r.0 == victim).expect("the victim is a resident");
@@ -1870,7 +1944,7 @@ mod tests {
         }).unwrap();
         mgr.load_model_with_options("b", &p_b, LoadOptions::default()).unwrap();
 
-        let pending = mgr.evict_for(100).unwrap();
+        let pending = mgr.evict_for(100, EvictionPriority::Normal).unwrap();
         assert_eq!(pending[0].mmproj_path.as_deref(), Some(mmproj.as_path()));
     }
 
@@ -1973,6 +2047,40 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         assert!(!mgr.is_loaded("a"), "reload must not fire without into_arc()");
+    }
+
+    #[test]
+    fn a_load_that_fits_only_by_evicting_a_higher_priority_fails_and_evicts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two models (2 x 2148 = 4296) and the new one's file (100) need 4396.
+        let mgr = test_manager(4350);
+        for name in ["high", "low"] {
+            let path = fake_model_file(dir.path(), &format!("{name}.gguf"), 100);
+            let priority = if name == "high" { EvictionPriority::High } else { EvictionPriority::Low };
+            mgr.load_model_with_options(name, &path, LoadOptions { priority, ..Default::default() }).unwrap();
+        }
+        let p_new = fake_model_file(dir.path(), "new.gguf", 100);
+        // A low-priority load may evict "low" but not "high": 2148 of the
+        // budget is left beside it, enough.
+        mgr.load_model_with_options("new", &p_new, LoadOptions { priority: EvictionPriority::Low, ..Default::default() }).unwrap();
+        assert!(mgr.is_loaded("high") && mgr.is_loaded("new") && !mgr.is_loaded("low"));
+
+        // With only high-priority models left, a normal load can't fit.
+        let p_high2 = fake_model_file(dir.path(), "high2.gguf", 100);
+        mgr.load_model_with_options("high2", &p_high2, LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        assert!(mgr.is_loaded("high") && mgr.is_loaded("high2"));
+        let p_late = fake_model_file(dir.path(), "late.gguf", 100);
+        let err = mgr.load_model_with_options("late", &p_late, LoadOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("models of higher priority, which a load doesn't evict (high, high2)"), "{err}");
+        assert!(mgr.is_loaded("high") && mgr.is_loaded("high2"));
+    }
+
+    #[test]
+    fn priorities_parse_from_their_names() {
+        assert_eq!("high".parse::<EvictionPriority>(), Ok(EvictionPriority::High));
+        assert_eq!("Low".parse::<EvictionPriority>(), Ok(EvictionPriority::Low));
+        assert_eq!("normal".parse::<EvictionPriority>(), Ok(EvictionPriority::Normal));
+        assert!("urgent".parse::<EvictionPriority>().unwrap_err().contains("use low, normal or high"));
     }
 
     #[test]
@@ -3118,9 +3226,10 @@ mod gpu_budget_tests {
             ("newer", 500, EvictionPriority::Normal, t(2)),
             ("newest", 500, EvictionPriority::Normal, t(3)),
         ];
-        assert!(gpu_evictions(2000, 500, residents).is_empty());
-        assert_eq!(gpu_evictions(1500, 500, residents), ["old"]);
-        assert_eq!(gpu_evictions(1200, 500, residents), ["old", "newer"]);
+        let normal = EvictionPriority::Normal;
+        assert!(gpu_evictions(2000, 500, normal, residents).is_empty());
+        assert_eq!(gpu_evictions(1500, 500, normal, residents), ["old"]);
+        assert_eq!(gpu_evictions(1200, 500, normal, residents), ["old", "newer"]);
     }
 
     #[test]
@@ -3130,6 +3239,44 @@ mod gpu_budget_tests {
             ("normal", 500, EvictionPriority::Normal, t(2)),
             ("low_recent", 500, EvictionPriority::Low, t(3)),
         ];
-        assert_eq!(gpu_evictions(1000, 500, residents), ["low_recent", "normal"]);
+        assert_eq!(gpu_evictions(1000, 500, EvictionPriority::High, residents), ["low_recent", "normal"]);
+        assert_eq!(gpu_evictions(500, 500, EvictionPriority::High, residents), ["low_recent", "normal", "high_old"]);
+    }
+
+    #[test]
+    fn a_load_evicts_no_model_of_a_higher_priority() {
+        let residents = [
+            ("high", 500, EvictionPriority::High, t(1)),
+            ("normal", 500, EvictionPriority::Normal, t(2)),
+            ("low", 500, EvictionPriority::Low, t(3)),
+        ];
+        assert_eq!(gpu_evictions(500, 500, EvictionPriority::Normal, residents), ["low", "normal"]);
+        assert_eq!(gpu_evictions(500, 500, EvictionPriority::Low, residents), ["low"]);
+    }
+
+    #[test]
+    fn a_model_next_to_one_of_a_higher_priority_gets_the_layers_that_fit_beside_it() {
+        let s = Setup::new();
+        s.load_with("a", LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        s.load("b").unwrap();
+        // a's 716 MB stay: b gets 9 of its 10 layers in the 564 MB left.
+        assert_eq!(s.loaded(), ["a", "b"]);
+        assert_eq!(s.layers("a"), 999);
+        assert_eq!(s.layers("b"), 9);
+        // A load of a's priority evicts it as before.
+        s.load_with("c", LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        assert!(s.loaded().contains(&"c".to_string()));
+    }
+
+    #[test]
+    fn a_model_next_to_one_of_a_higher_priority_does_not_spill_into_it() {
+        let mut s = Setup::new();
+        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.load_with("a", LoadOptions { priority: EvictionPriority::High, ..Default::default() }).unwrap();
+        s.load("big").unwrap();
+        // Where the driver spills, big alone would load whole; next to a, it
+        // gets what a leaves: 4 of its 10 layers in 564 MB.
+        assert_eq!(s.loaded(), ["a", "big"]);
+        assert_eq!(s.layers("big"), 4);
     }
 }
