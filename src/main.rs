@@ -52,6 +52,11 @@ enum Commands {
         /// Model name (any form `spindll list` prints)
         model: String,
 
+        /// Eviction priority: low, normal or high. A load never evicts a
+        /// model of a higher priority than its own
+        #[arg(long, default_value = "normal")]
+        priority: spindll::engine::EvictionPriority,
+
         /// gRPC port of the running server (default: from the server lockfile)
         #[arg(long)]
         port: Option<u16>,
@@ -108,6 +113,11 @@ enum Commands {
         /// Default GPU layers (omit to auto-detect)
         #[arg(long)]
         gpu_layers: Option<u32>,
+
+        /// Eviction priority of the model given to preload: low, normal or
+        /// high. A load never evicts a model of a higher priority than its own
+        #[arg(long, default_value = "normal", requires = "model")]
+        priority: spindll::engine::EvictionPriority,
 
         /// Memory budget for loaded models (e.g. "8G", omit for what a model can take before the system swaps)
         #[arg(long)]
@@ -614,13 +624,19 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             let store = spindll::model_store::ModelStore::new(None);
             store.remove(&model, purge)?;
         }
-        Commands::Load { model, port, host } => {
+        Commands::Load { model, priority, port, host } => {
             let addr = server_grpc_addr(host, port)?;
+            let priority = match priority {
+                spindll::engine::EvictionPriority::Low => spindll::proto::EvictionPriority::PriorityLow,
+                spindll::engine::EvictionPriority::Normal => spindll::proto::EvictionPriority::PriorityNormal,
+                spindll::engine::EvictionPriority::High => spindll::proto::EvictionPriority::PriorityHigh,
+            };
             let resp = connect_server(addr)
                 .await?
                 .load(spindll::proto::LoadRequest {
                     model: model.clone(),
                     gpu_layers: -1, // -1 = let the server decide
+                    priority: priority as i32,
                     ..Default::default()
                 })
                 .await
@@ -647,6 +663,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             allow_hosts,
             ctx_size,
             gpu_layers,
+            priority,
             budget,
             kv_cache,
             no_kv_cache,
@@ -744,6 +761,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
                         &resolved.path,
                         spindll::engine::LoadOptions {
                             digest: resolved.digest,
+                            priority,
                             #[cfg(feature = "vision")]
                             mmproj_path: resolved.mmproj_path,
                             ..Default::default()

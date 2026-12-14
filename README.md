@@ -30,7 +30,7 @@ Models are loaded automatically on first request, or explicitly via the `Load` R
 - **Streaming inference** -- token-by-token output over gRPC, HTTP/SSE, or OpenAI-compatible API
 - **OpenAI-compatible API** -- `/v1/chat/completions`, `/v1/completions`, and tool/function calling for AnythingLLM, Open WebUI, and any OpenAI client
 - **Agent-client APIs** -- Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), so Claude Code and Codex CLI run against spindll as a local backend
-- **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded
+- **Multi-model** -- multiple models loaded concurrently, LRU eviction when budget exceeded: system RAM, a discrete GPU's own memory on Windows and Linux, and on a Mac the part of RAM Metal recommends for the GPU (two-thirds on a 16 GB Mac). A model too big for the GPU gets the layers that fit, and the rest run on the CPU, except with CUDA on Windows, where the driver keeps what doesn't fit in system RAM, and on a Mac, where macOS pages it
 - **Continuous batching** -- concurrent requests to the same model share a single context via sequence IDs
 - **Prompt prefix reuse** -- each GGUF model keeps its llama.cpp context between requests, so a chat that grows turn by turn, or a new question under the same system prompt, reads only what's new; a chat that another one replaced picks up again from the in-memory KV cache; MLX models reuse prefixes through their own prompt cache
 - **KV cache** -- prompt caches in memory and on disk, with optional ChaCha20-Poly1305 encryption at rest; the disk one matches whole prompts, and the in-memory one also finds a saved prompt or conversation by its longest shared prefix; the `Prefill` call fills them ahead of a request
@@ -63,7 +63,7 @@ spindll rm <model> [flags]            # delete a local model, alias: remove (pro
 spindll run <model> "prompt" [flags]   # one-shot inference (no server)
 spindll bench <model> [other]         # benchmark one or two models (needs --features bench)
 spindll serve [model] [options]       # start gRPC + HTTP server, optionally preloading a model
-spindll load <model> [--port N]       # load a model into a running server
+spindll load <model> [flags]          # load a model into a running server (--priority, --port)
 spindll unload <model> [--port N]     # drop a model from memory (stays on disk)
 spindll import [OPTIONS]              # import models (from Ollama, HuggingFace cache, or file path)
 spindll status                        # query a running server
@@ -139,6 +139,9 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
                            (repeatable), such as the name a reverse proxy sends.
 --ctx-size <N>             Context window size [default: 2048]
 --gpu-layers <N>           GPU layers (omit to auto-detect)
+--priority <P>             Eviction priority of the preloaded model: low, normal or
+                           high [default: normal]. Low goes first when memory runs
+                           short, and a load never evicts a model of higher priority
 --budget <SIZE>            Memory budget, e.g. "8G". Default: what a model can
                            take before the system starts swapping (on macOS,
                            counted from the compressor's swap line; the kernel's

@@ -28,6 +28,7 @@ use crate::engine::multimodal::{ContentPart, MultimodalMessage};
 #[cfg(feature = "vision")]
 use crate::engine::token_piece;
 use super::traits::{BackendLoadParams, BackendModel, EmbedResult, InferenceBackend};
+use crate::scheduler::gpu_budget::GpuShape;
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 
@@ -120,6 +121,120 @@ fn sum_gpu_memory(devices: &[llama_cpp_2::LlamaBackendDevice]) -> GpuMemory {
             total: sum.total + d.memory_total as u64,
             free: sum.free + d.memory_free as u64,
         })
+}
+
+/// The memory of the discrete GPUs llama.cpp runs models on, or `None` when
+/// it has none: models then share system RAM with everything else, which the
+/// RAM budget covers. Apple Silicon's GPU counts as a discrete one in
+/// llama.cpp, but its memory is that same RAM.
+pub fn discrete_gpu_memory() -> Option<GpuMemory> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        return None;
+    }
+    discrete_only(&llama_cpp_2::list_llama_ggml_backend_devices())
+}
+
+fn discrete_only(devices: &[llama_cpp_2::LlamaBackendDevice]) -> Option<GpuMemory> {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(devices))
+}
+
+/// On a Mac, the memory Metal recommends a process keep on Apple Silicon's
+/// GPU, and what is left of it, as llama.cpp reads them: MLX's arrays count
+/// in it too. `None` elsewhere.
+pub fn metal_gpu_memory() -> Option<GpuMemory> {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let devices = llama_cpp_2::list_llama_ggml_backend_devices();
+    devices.iter().any(|d| d.device_type == Gpu).then(|| sum_gpu_memory(&devices))
+}
+
+/// Whether the discrete GPU's driver keeps what doesn't fit in the GPU's
+/// memory in system RAM instead of failing the allocation. NVIDIA's driver
+/// does that for CUDA on Windows (its "sysmem fallback", on by default).
+/// Vulkan fails there, and Linux has no such fallback.
+pub fn discrete_gpu_spills() -> bool {
+    cfg!(target_os = "windows") && cuda_gpu(&llama_cpp_2::list_llama_ggml_backend_devices())
+}
+
+fn cuda_gpu(devices: &[llama_cpp_2::LlamaBackendDevice]) -> bool {
+    use llama_cpp_2::LlamaBackendDeviceType::Gpu;
+    devices.iter().any(|d| d.device_type == Gpu && d.backend == "CUDA")
+}
+
+/// Read a model's GPU numbers without loading its weights. A vocabulary-only
+/// load gives its vocabulary and its GGUF metadata, but not its
+/// hyperparameters: llama.cpp skips them, and asking such a model for its
+/// layers aborts the process. So layers, heads and context come from the
+/// metadata. The weights count at their file size: llama.cpp keeps the token
+/// embeddings on the CPU, but a model that ties its output to them puts a
+/// copy of them on the GPU.
+fn read_gpu_shape(path: &Path, mmproj_path: Option<&Path>) -> Option<GpuShape> {
+    let params = LlamaModelParams::default().with_vocab_only(true);
+    let model = LlamaModel::load_from_file(shared_backend(), path, &params).ok()?;
+    let arch = model.meta_val_str("general.architecture").ok()?;
+    let meta = |key: &str| model.meta_val_str(&format!("{arch}.{key}")).ok();
+    let number = |key: &str| meta(key).and_then(|v| v.trim().parse::<u64>().ok());
+    let n_layer = number("block_count")?;
+    let heads = meta("attention.head_count").and_then(|v| per_layer(&v, n_layer));
+    // Without a KV head count, every head has its own keys and values.
+    let kv_heads = meta("attention.head_count_kv").and_then(|v| per_layer(&v, n_layer)).or(heads);
+    let kv_bytes_per_token = kv_bytes_per_token_pure(
+        1,
+        kv_heads.map_or(0, |(sum, _)| sum),
+        number("embedding_length").unwrap_or(0),
+        heads.map_or(0, |(_, most)| most),
+        number("attention.key_length"),
+        number("attention.value_length"),
+    );
+    let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    Some(GpuShape {
+        weights: gguf_bytes(path),
+        projector: mmproj_path.map_or(0, gguf_bytes),
+        n_layer: small(n_layer),
+        kv_bytes_per_token,
+        n_vocab: u32::try_from(model.n_vocab()).unwrap_or(0),
+        n_ctx_train: small(number("context_length").unwrap_or(0)),
+    })
+}
+
+/// A head count from GGUF metadata, one number for every layer or one per
+/// layer ("8", or "[0, 0, 8, ...]" for a hybrid model whose recurrent layers
+/// have none), as (the sum over the layers, the largest).
+fn per_layer(value: &str, n_layer: u64) -> Option<(u64, u64)> {
+    let value = value.trim();
+    match value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        Some(list) => {
+            let counts = list
+                .split(',')
+                .map(|n| n.trim().parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()?;
+            Some((counts.iter().sum(), counts.iter().copied().max().unwrap_or(0)))
+        }
+        None => {
+            let n = value.parse::<u64>().ok()?;
+            Some((n * n_layer, n))
+        }
+    }
+}
+
+/// A GGUF's size on disk, every part of a split one: llama.cpp loads
+/// `<name>-00002-of-00003.gguf` and the rest from the first part.
+fn gguf_bytes(path: &Path) -> u64 {
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let parts = name.split_once("-00001-of-").and_then(|(prefix, rest)| {
+        let n: u32 = rest.strip_suffix(".gguf")?.parse().ok()?;
+        Some((prefix, n))
+    });
+    match parts {
+        Some((prefix, n)) => (1..=n)
+            .map(|i| size(&path.with_file_name(format!("{prefix}-{i:05}-of-{n:05}.gguf"))))
+            .sum(),
+        None => size(path),
+    }
 }
 
 /// Pure n_ctx sizing logic, separated from model loading for testability.
@@ -268,6 +383,10 @@ impl InferenceBackend for LlamaCppBackend {
 
     fn name(&self) -> &str {
         "llamacpp"
+    }
+
+    fn gpu_shape(&self, path: &Path, mmproj_path: Option<&Path>) -> Option<GpuShape> {
+        read_gpu_shape(path, mmproj_path)
     }
 }
 
@@ -770,6 +889,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_cuda_gpu_counts_as_spilling() {
+        use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
+        let on = |backend: &str, device_type| llama_cpp_2::LlamaBackendDevice { backend: backend.into(), ..device(device_type, 0, 0) };
+        assert!(cuda_gpu(&[on("CPU", Cpu), on("CUDA", Gpu)]));
+        assert!(!cuda_gpu(&[on("CPU", Cpu), on("Vulkan", Gpu)]));
+        assert!(!cuda_gpu(&[on("CUDA", IntegratedGpu)]));
+        assert!(!cuda_gpu(&[]));
+    }
+
+    #[test]
     fn gpu_memory_counts_discrete_gpus_or_else_integrated_ones() {
         use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
         const GB: usize = 1 << 30;
@@ -784,6 +913,82 @@ mod tests {
         assert_eq!(sum_gpu_memory(&laptop), GpuMemory { total: 8 << 30, free: 6 << 30 });
         // The CPU alone: nothing.
         assert_eq!(sum_gpu_memory(&[device(Cpu, 16 * GB, 8 * GB)]), GpuMemory::default());
+    }
+
+    #[test]
+    fn only_a_discrete_gpu_gets_its_own_budget() {
+        use llama_cpp_2::LlamaBackendDeviceType::{Cpu, Gpu, IntegratedGpu};
+        const GB: usize = 1 << 30;
+        let pc = [device(Cpu, 64 * GB, 40 * GB), device(Gpu, 10 * GB, 9 * GB), device(IntegratedGpu, 32 * GB, 30 * GB)];
+        assert_eq!(discrete_only(&pc), Some(GpuMemory { total: 10 << 30, free: 9 << 30 }));
+        // An integrated GPU runs models in system RAM.
+        let laptop = [device(Cpu, 16 * GB, 8 * GB), device(IntegratedGpu, 8 * GB, 6 * GB)];
+        assert_eq!(discrete_only(&laptop), None);
+        assert_eq!(discrete_only(&[device(Cpu, 16 * GB, 8 * GB)]), None);
+    }
+
+    #[test]
+    fn head_counts_read_as_one_number_or_one_per_layer() {
+        assert_eq!(per_layer("8", 32), Some((256, 8)));
+        // LFM2: attention on some layers only.
+        assert_eq!(per_layer("[0, 0, 8, 0, 8]", 5), Some((16, 8)));
+        assert_eq!(per_layer("[true, false]", 2), None);
+        assert_eq!(per_layer("", 2), None);
+    }
+
+    /// The shape read without loading the weights matches what a full load
+    /// of the same model reports. `SPINDLL_GPU_SHAPE_GGUF` names the model.
+    #[test]
+    #[ignore] // requires a downloaded model
+    fn a_shape_read_without_weights_matches_the_loaded_model() {
+        let path = std::env::var("SPINDLL_GPU_SHAPE_GGUF").expect("set SPINDLL_GPU_SHAPE_GGUF to a GGUF");
+        let path = Path::new(&path);
+        let shape = read_gpu_shape(path, None).expect("a shape");
+        let params = LlamaModelParams::default().with_n_gpu_layers(0);
+        let model = LlamaModel::load_from_file(shared_backend(), path, &params).unwrap();
+        assert_eq!(shape.n_layer, model.n_layer());
+        assert_eq!(shape.n_ctx_train, model.n_ctx_train());
+        assert_eq!(i64::from(shape.n_vocab), i64::from(model.n_vocab()));
+        assert_eq!(shape.kv_bytes_per_token, kv_bytes_per_token(&model));
+        assert_eq!(shape.weights, std::fs::metadata(path).unwrap().len());
+        assert!(shape.weights >= model.size(), "{} < {}", shape.weights, model.size());
+        eprintln!("{shape:?}");
+    }
+
+    #[test]
+    fn a_split_gguf_counts_every_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, len: u64| {
+            let p = dir.path().join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p
+        };
+        let first = make("qwen2.5-3b-instruct-fp16-00001-of-00002.gguf", 300);
+        make("qwen2.5-3b-instruct-fp16-00002-of-00002.gguf", 200);
+        assert_eq!(gguf_bytes(&first), 500);
+        assert_eq!(gguf_bytes(&make("model.gguf", 42)), 42);
+        // A missing part counts as nothing rather than failing the load.
+        let lone = make("lone-00001-of-00003.gguf", 7);
+        assert_eq!(gguf_bytes(&lone), 7);
+    }
+
+    /// Apple Silicon's GPU is a `Gpu` to llama.cpp, but its memory is system
+    /// RAM, so it keeps the RAM budget.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_silicon_has_no_discrete_gpu() {
+        assert_eq!(discrete_gpu_memory(), None);
+    }
+
+    /// Metal recommends keeping part of the RAM on the GPU: 10.7 of 16 GB on
+    /// an M4, 17.8 of 24 GB on an M4 Pro.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_counts_its_gpu_against_metals_recommended_limit() {
+        let metal = metal_gpu_memory().expect("the Metal device");
+        let ram = crate::scheduler::budget::total_memory_bytes();
+        assert!(metal.total >= ram / 2 && metal.total <= ram * 4 / 5, "{} of {ram}", metal.total);
+        assert!(metal.free <= metal.total);
     }
 
     // A representative KV-per-token value (Llama-3-8B: 32 layers, 8 kv_heads, 128 head_dim, fp16).

@@ -31,6 +31,16 @@ pub trait InferenceBackend: Send + Sync {
     ) -> anyhow::Result<Box<dyn BackendModel>>;
 
     fn name(&self) -> &str;
+
+    /// What a model at `path` would take on a discrete GPU, read without
+    /// loading its weights. `None` for a backend that never runs on one.
+    fn gpu_shape(
+        &self,
+        _path: &Path,
+        _mmproj_path: Option<&Path>,
+    ) -> Option<crate::scheduler::gpu_budget::GpuShape> {
+        None
+    }
 }
 
 pub trait BackendModel: Send + Sync {

@@ -437,6 +437,10 @@ struct LoadRequest {
     model: String,
     #[serde(default)]
     gpu_layers: Option<i32>,
+    /// `low`, `normal` or `high`: a load never evicts a model of a higher
+    /// priority than its own.
+    #[serde(default)]
+    priority: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -448,6 +452,12 @@ async fn load(
     State(state): State<AppState>,
     Json(req): Json<LoadRequest>,
 ) -> impl IntoResponse {
+    let priority = match req.priority.as_deref().map(str::parse).transpose() {
+        Ok(p) => p.unwrap_or_default(),
+        Err(e) => {
+            return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response();
+        }
+    };
     let resolved = match state.store.resolve(&req.model) {
         Ok(r) => r,
         Err(e) => {
@@ -468,6 +478,7 @@ async fn load(
     let manager = state.manager.clone();
     let opts = crate::engine::manager::LoadOptions {
         gpu_layers,
+        priority,
         digest: resolved.digest,
         #[cfg(feature = "vision")]
         mmproj_path: resolved.mmproj_path,
@@ -1873,6 +1884,29 @@ pub(crate) mod tests {
 
         let mgr = ModelManager::with_backends(vec![backend], 0);
         (Arc::new(store), Arc::new(mgr))
+    }
+
+    #[tokio::test]
+    async fn load_takes_a_priority_and_refuses_an_unknown_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mgr) = setup_store_and_manager(dir.path());
+        let app = router(mgr.clone(), store);
+        let load = |body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/load")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let resp = app.clone().oneshot(load(serde_json::json!({"model": "test-org/test-model", "priority": "urgent"}))).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("use low, normal or high"));
+
+        let resp = app.oneshot(load(serde_json::json!({"model": "test-org/test-model", "priority": "high"}))).await.unwrap();
+        assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]

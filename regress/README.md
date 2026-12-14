@@ -40,7 +40,8 @@ Other options:
   (40 tokens/s on Metal, 150 on Vulkan and CUDA, 5 on the CPU) only catch a
   model running in the wrong place. The report shows the measured speed, so
   set the floor per machine once you know it.
-- `--only server,mlx`: run some groups only.
+- `--only server,mlx`: run some groups only. The `gpu` group runs only when
+  named this way: it downloads 8 GB of models.
 - `--keep`: keep the throwaway homes to look inside them.
 - `--out DIR`, `--hf-home DIR`: where the report goes, and which HuggingFace
   cache to reuse downloads from.
@@ -60,6 +61,7 @@ failed.
 | `server` | `serve` answers `/health` and writes its lockfile; its first chat after loading is not much slower than the next, and a warm chat meets the speed floor; it listens on this machine only unless `--host` says otherwise, and answers only pages and host names on this machine; `/v1/models` lists the model once; `/v1/chat/completions`, plain and streamed; a reply cut at `max_tokens` reports `length` and counts every token; `/v1/messages`; `/v1/responses`; a second question under the same long system prompt reuses it, an exact repeat reads one token and gives the same reply, and a chat that another chat replaced picks up where it left off; `/models/{id}/unload` and `/load` swap the model out and back; the server stops cleanly on SIGTERM and removes its lockfile; with `--batch-slots 2`, two chats at once both answer and the server still stops cleanly |
 | `mlx` | the same, for an MLX model, plus a prompt-cache hit giving the same reply as a cold run, and a model whose files are gone saying what fixes it and being repaired by a re-pull; the MLX copy of SmolVLM names the colour in an image and answers a text chat; gemma-3 stops at the end of its turn (`mac-mlx` only) |
 | `cleanup` | `rm` deletes the store entry and keeps the HuggingFace download |
+| `gpu` | on a discrete GPU (Vulkan and CUDA profiles), two models that don't both fit at a 16,384-token context, Llama-3.1-8B then gemma-3-4b: the second evicts the first and keeps 70% of its speed alone (the faster of two chats), instead of running partly from system RAM |
 
 A last check confirms the real `~/.spindll/registry.json` and the server
 lockfile were left alone.

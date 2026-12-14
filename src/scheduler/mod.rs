@@ -7,3 +7,4 @@
 //! that won't fit, and handles LRU eviction.
 
 pub mod budget;
+pub mod gpu_budget;
