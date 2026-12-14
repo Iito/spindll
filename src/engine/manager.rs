@@ -76,8 +76,11 @@ pub struct LoadedModel {
     /// included: weights, KV cache and compute buffers. 0 when it doesn't
     /// run on one.
     pub gpu_bytes: u64,
-    /// Timestamp of the last inference request (used for LRU eviction).
+    /// When it last started or finished a request, for LRU eviction.
     pub last_used: RwLock<Instant>,
+    /// Requests it is running now: a busy model isn't idle, however long ago
+    /// its request started.
+    in_flight: Arc<AtomicUsize>,
     /// Number of layers offloaded to GPU.
     pub gpu_layers: u32,
     /// Original gpu_layers request, reused on idle-reload.
@@ -97,6 +100,17 @@ pub struct LoadedModel {
     pub idle_reload: Option<Duration>,
     #[cfg(feature = "vision")]
     pub mmproj_path: Option<PathBuf>,
+}
+
+impl LoadedModel {
+    /// Its last use, for picking what to evict: now while it runs a request.
+    fn last_use(&self) -> Instant {
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            Instant::now()
+        } else {
+            *self.last_used.read().unwrap()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +206,28 @@ impl<'a> ActiveGuard<'a> {
 impl<'a> Drop for ActiveGuard<'a> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A request on one model, from its start to its end: the model counts as
+/// in use all along, and its last use is stamped at both ends, so one that
+/// just finished a long answer isn't the least recently used. Take it before
+/// any lock on the model table in the same function: it drops after them,
+/// and its drop takes that lock again.
+struct InUse<'a> {
+    manager: &'a ModelManager,
+    model: &'a str,
+    in_flight: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        if let Some(m) = self.manager.models.read().unwrap().get(self.model) {
+            *m.last_used.write().unwrap() = Instant::now();
+        }
     }
 }
 
@@ -355,9 +391,7 @@ impl ModelManager {
                         budget as f64 / 1_073_741_824.0
                     );
                 }
-                pick_evict_victim(models.iter().map(|(name, m)| {
-                    (name.as_str(), m.priority, *m.last_used.read().unwrap())
-                }))
+                pick_evict_victim(models.iter().map(|(name, m)| (name.as_str(), m.priority, m.last_use())))
                 .map(|s| s.to_string())
                 .unwrap()
             };
@@ -429,7 +463,7 @@ impl ModelManager {
             models
                 .iter()
                 .filter(|(_, m)| m.gpu_bytes > 0)
-                .map(|(n, m)| (n.clone(), m.gpu_bytes, m.priority, *m.last_used.read().unwrap()))
+                .map(|(n, m)| (n.clone(), m.gpu_bytes, m.priority, m.last_use()))
                 .collect()
         };
         let advice = "Put fewer of its layers on the GPU (--gpu-layers) or give it a smaller context (--ctx-size).";
@@ -744,6 +778,7 @@ impl ModelManager {
             scheduler_size_bytes,
             gpu_bytes,
             last_used: RwLock::new(Instant::now()),
+            in_flight: Arc::default(),
             gpu_layers: layers,
             requested_gpu_layers: gpu_layers,
             digest,
@@ -763,6 +798,16 @@ impl ModelManager {
 
     fn record_activity(&self) {
         *self.last_activity.write().unwrap() = Instant::now();
+    }
+
+    /// Start a request on `model`: see [`InUse`].
+    fn begin_use<'a>(&'a self, model: &'a str) -> InUse<'a> {
+        let in_flight = self.models.read().unwrap().get(model).map(|m| {
+            m.in_flight.fetch_add(1, Ordering::SeqCst);
+            *m.last_used.write().unwrap() = Instant::now();
+            Arc::clone(&m.in_flight)
+        });
+        InUse { manager: self, model, in_flight }
     }
 
     fn cancel_watcher(&self, name: &str) {
@@ -911,13 +956,13 @@ impl ModelManager {
         mut on_token: impl FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
         let _active = ActiveGuard::new(&self.active_requests);
-        let batch_tx = {
-            let models = self.models.read().unwrap();
-            models.get(model_name).and_then(|m| {
-                *m.last_used.write().unwrap() = Instant::now();
-                m.batch_tx.clone()
-            })
-        };
+        let _in_use = self.begin_use(model_name);
+        let batch_tx = self
+            .models
+            .read()
+            .unwrap()
+            .get(model_name)
+            .and_then(|m| m.batch_tx.clone());
         *self.last_activity.write().unwrap() = Instant::now();
 
         let start = Instant::now();
@@ -1025,7 +1070,6 @@ impl ModelManager {
         let loaded = models
             .get(model_name)
             .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
-        *loaded.last_used.write().unwrap() = Instant::now();
 
         if let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
             return self.generate_gguf(llama, loaded, model_name, prompt, params, encryption_key, on_token);
@@ -1096,13 +1140,13 @@ impl ModelManager {
         mut on_token: impl FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
         let _active = ActiveGuard::new(&self.active_requests);
-        let batch_tx = {
-            let models = self.models.read().unwrap();
-            models.get(model_name).and_then(|m| {
-                *m.last_used.write().unwrap() = Instant::now();
-                m.batch_tx.clone()
-            })
-        };
+        let _in_use = self.begin_use(model_name);
+        let batch_tx = self
+            .models
+            .read()
+            .unwrap()
+            .get(model_name)
+            .and_then(|m| m.batch_tx.clone());
         *self.last_activity.write().unwrap() = Instant::now();
 
         // Under the `grammar` feature, attach a lazy GBNF grammar that forces a
@@ -1170,7 +1214,6 @@ impl ModelManager {
         let loaded = models
             .get(model_name)
             .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
-        *loaded.last_used.write().unwrap() = Instant::now();
 
         // GGUF models take the prompt as a string.
         if let Some(llama) = loaded.model.as_any().downcast_ref::<LlamaCppModel>() {
@@ -1200,6 +1243,7 @@ impl ModelManager {
         mut on_token: impl FnMut(&str) -> bool,
     ) -> anyhow::Result<GenerateResult> {
         let _active = ActiveGuard::new(&self.active_requests);
+        let _in_use = self.begin_use(model_name);
         *self.last_activity.write().unwrap() = Instant::now();
 
         let start = Instant::now();
@@ -1208,7 +1252,6 @@ impl ModelManager {
             let loaded = models
                 .get(model_name)
                 .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
-            *loaded.last_used.write().unwrap() = Instant::now();
 
             if !loaded.model.supports_vision() {
                 anyhow::bail!("model '{}' does not support vision (no mmproj loaded)", model_name);
@@ -1279,11 +1322,11 @@ impl ModelManager {
         text: &str,
     ) -> anyhow::Result<crate::backend::EmbedResult> {
         let _active = ActiveGuard::new(&self.active_requests);
+        let _in_use = self.begin_use(model_name);
         let models = self.models.read().unwrap();
         let loaded = models
             .get(model_name)
             .ok_or_else(|| anyhow::anyhow!("model '{}' not loaded", model_name))?;
-        *loaded.last_used.write().unwrap() = Instant::now();
         self.record_activity();
 
         let start = Instant::now();
@@ -2612,8 +2655,9 @@ mod gpu_budget_tests {
             &self,
             _prompt: &str,
             _params: &GenerateParams,
-            _on_token: &mut dyn FnMut(&str) -> bool,
+            on_token: &mut dyn FnMut(&str) -> bool,
         ) -> anyhow::Result<GenerateResult> {
+            on_token("x");
             Ok(GenerateResult::default())
         }
         fn apply_chat_template(
@@ -2763,6 +2807,35 @@ mod gpu_budget_tests {
         // a gets the whole 1280 MB; c what a's 716 MB leave of it. (RAM
         // available for the test is more than either.)
         assert_eq!(*s.budgets.lock().unwrap(), [1280 * MIB, 564 * MIB]);
+    }
+
+    #[test]
+    fn a_model_running_a_request_is_not_idle() {
+        let s = Setup::new();
+        s.load("c").unwrap();
+        s.load("a").unwrap();
+        // c started a request long before a loaded, and is still running it.
+        let request = s.mgr.begin_use("c");
+        *s.mgr.models.read().unwrap()["c"].last_used.write().unwrap() = t(1);
+        s.load("b").unwrap();
+        assert_eq!(s.loaded(), ["b", "c"]);
+        drop(request);
+    }
+
+    #[test]
+    fn a_request_stamps_its_end_as_well_as_its_start() {
+        let s = Setup::new();
+        s.load("c").unwrap();
+        s.load("a").unwrap();
+        // c's request started long before a loaded, and ends after.
+        s.mgr
+            .generate("c", "hi", &GenerateParams::default(), None, |_| {
+                *s.mgr.models.read().unwrap()["c"].last_used.write().unwrap() = t(1);
+                true
+            })
+            .unwrap();
+        s.load("b").unwrap();
+        assert_eq!(s.loaded(), ["b", "c"]);
     }
 
     #[test]
