@@ -529,7 +529,7 @@ impl Suite {
         let mut alone = None;
         self.check("gpu.alone", &format!("{} alone, for its speed", second.repo), |s| {
             timed_chat(&s.client, &base, second.repo)?;
-            let warm = timed_chat(&s.client, &base, second.repo)?;
+            let warm = faster(timed_chat(&s.client, &base, second.repo)?, timed_chat(&s.client, &base, second.repo)?);
             let found = speed_verdict(&warm, 1.0).logs(logs.clone());
             alone = Some(warm);
             Ok(found)
@@ -543,7 +543,7 @@ impl Suite {
         self.check("gpu.pair", "a second model that doesn't fit next to the first evicts it and runs as fast as alone", |s| {
             timed_chat(&s.client, &base, first.repo)?;
             timed_chat(&s.client, &base, second.repo)?;
-            let warm = timed_chat(&s.client, &base, second.repo)?;
+            let warm = faster(timed_chat(&s.client, &base, second.repo)?, timed_chat(&s.client, &base, second.repo)?);
             let (_, status) = http::get_json(&s.client, &format!("{base}/v1/status"))?;
             let loaded = status["models"]["loaded_models"].to_string();
             Ok(pair_verdict(&alone, &warm, &loaded).logs(logs.clone()))
@@ -1102,8 +1102,16 @@ fn timed_chat(client: &Client, base: &str, model: &str) -> Result<Timed> {
     Ok(Timed { status, tokens, elapsed })
 }
 
-/// The second model next to the first must keep 80% of its speed alone. On
-/// an RTX 3080, spilling into system RAM cost gemma2:9b 40 to 87%.
+/// The faster of two timed chats: one 64-token chat varies by a fifth from
+/// run to run on an RTX 3080.
+fn faster(a: Timed, b: Timed) -> Timed {
+    let rate = |t: &Timed| t.tokens as f64 / t.elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
+    if b.status == 200 && (a.status != 200 || rate(&b) > rate(&a)) { b } else { a }
+}
+
+/// The second model next to the first must keep 70% of its speed alone. On
+/// an RTX 3080, spilling into system RAM left gemma2:9b 13 to 61% of it, and
+/// timing noise alone went down to 77%.
 fn pair_verdict(alone: &Timed, paired: &Timed, loaded: &str) -> Found {
     if alone.status != 200 || paired.status != 200 {
         return Found::fail(format!("HTTP {} alone, {} next to the first model", alone.status, paired.status));
@@ -1112,7 +1120,7 @@ fn pair_verdict(alone: &Timed, paired: &Timed, loaded: &str) -> Found {
     let (a, p) = (tok_s(alone), tok_s(paired));
     let detail = format!("{p:.0} tokens/s next to the first model, {a:.0} alone; loaded after: {loaded}");
     let metrics = json!({"alone_tok_s": (a * 10.0).round() / 10.0, "paired_tok_s": (p * 10.0).round() / 10.0});
-    if p >= 0.8 * a { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
+    if p >= 0.7 * a { Found::pass(detail) } else { Found::fail(detail) }.metrics(metrics)
 }
 
 /// Fails only when the first chat took both three times the second and over
@@ -1415,9 +1423,19 @@ smollm:135m                                gguf     91.7 MB  llama    SmolLM 135
     fn a_second_model_keeps_most_of_its_speed_alone() {
         let alone = timed(700, 64); // 91 tokens/s
         assert_eq!(pair_verdict(&alone, &timed(800, 64), "[]").outcome, Outcome::Pass); // 80 tokens/s
+        assert_eq!(pair_verdict(&alone, &timed(950, 64), "[]").outcome, Outcome::Pass); // 67 tokens/s, 74%
         assert_eq!(pair_verdict(&alone, &timed(1200, 64), "[]").outcome, Outcome::Fail); // 53 tokens/s
         let refused = Timed { status: 500, ..timed(10, 0) };
         assert_eq!(pair_verdict(&alone, &refused, "[]").outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn the_faster_of_two_chats_counts() {
+        assert_eq!(faster(timed(700, 64), timed(600, 64)).elapsed, timed(600, 64).elapsed);
+        assert_eq!(faster(timed(600, 64), timed(700, 64)).elapsed, timed(600, 64).elapsed);
+        // A failed chat never counts as the faster one.
+        let refused = Timed { status: 500, ..timed(10, 64) };
+        assert_eq!(faster(timed(700, 64), refused).status, 200);
     }
 
     #[test]
