@@ -70,7 +70,7 @@ manager.generate(&m.key, "Hello!", &GenerateParams::default(), None, |token| {
 
 ### MLX prompt cache
 
-MLX models don't use the manager's KV cache. The Swift bridge keeps its own prompt cache, on by default: a RAM tier per model (512 MB) and a disk tier shared by all models (2 GB). See [mlx-bridge.md](mlx-bridge.md#prompt-kv-cache). Only `generate_chat` reaches it. To change the budgets or compress the cache, call these before the first MLX load. They exist only on Apple Silicon macOS builds with the `mlx` feature:
+MLX models don't use the manager's KV cache. The Swift bridge keeps its own prompt cache, on by default: a RAM tier per model (512 MB) and a disk tier shared by all models (3 GB). See [mlx-bridge.md](mlx-bridge.md#prompt-kv-cache). Only `generate_chat` reaches it. To change the budgets or compress the cache, call these before the first MLX load. They exist only on Apple Silicon macOS builds with the `mlx` feature:
 
 ```rust
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

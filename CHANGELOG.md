@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **The disk KV cache defaults to 3 GB** — at 2 GB, behind the 512 MB in-memory tier, it held about nine MLX chats that each opened with 2,000 tokens on an 8B model, so after ten such chats the first one was gone and was read again in full: 9.6 s on an Apple M4, slower than a new chat. At 3 GB it comes back from disk in 0.54 s, and memory doesn't grow. `--kv-cache` still sets the size, and `--no-kv-cache` turns it off.
 - **`GenerateResult` gains `cached_tokens`** — a backend that builds one by hand needs the new field, or `..Default::default()`. `cache_hit`, and the `cache_hit_rate` metric, now count a reused prefix as a hit.
 
 ### Fixed

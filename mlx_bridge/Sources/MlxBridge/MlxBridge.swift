@@ -169,7 +169,7 @@ private func trimmedToFit(_ cache: [any KVCache]) -> [any KVCache] {
 // ---------------------------------------------------------------------------
 
 private var mlxRamCacheBudget: Int64  = 512 * 1024 * 1024            // 512 MB
-private var mlxDiskCacheBudget: Int64 = 2 * 1024 * 1024 * 1024       // 2 GB
+private var mlxDiskCacheBudget: Int64 = 3 * 1024 * 1024 * 1024       // 3 GB
 
 /// Configure the prompt cache's RAM and disk byte budgets. Should be called
 /// before any models are loaded — `sharedMlxDiskCache` reads `diskBytes` on
