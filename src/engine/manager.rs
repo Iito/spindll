@@ -76,6 +76,10 @@ pub struct LoadedModel {
     /// included: weights, KV cache and compute buffers. 0 when it doesn't
     /// run on one.
     pub gpu_bytes: u64,
+    /// What it needs of the GPU and what the GPU has, when it was loaded
+    /// past that: a request whose context the GPU can't hold fails, since
+    /// contexts are made per request, and its error says why.
+    gpu_over: Option<String>,
     /// When it last started or finished a request, for LRU eviction.
     pub last_used: RwLock<Instant>,
     /// Requests it is running now: a busy model isn't idle, however long ago
@@ -758,7 +762,8 @@ impl ModelManager {
         };
 
         // A model loaded past what the GPU has may fail to: say why.
-        let over = place.as_ref().and_then(|p| p.over.as_deref());
+        let gpu_over = place.as_ref().and_then(|p| p.over.clone());
+        let over = gpu_over.as_deref();
         let explain = |e: anyhow::Error| match over {
             Some(over) => anyhow::anyhow!("{e}. {over}"),
             None => e,
@@ -846,6 +851,7 @@ impl ModelManager {
             size_bytes,
             scheduler_size_bytes,
             gpu_bytes,
+            gpu_over,
             last_used: RwLock::new(Instant::now()),
             in_flight: Arc::default(),
             gpu_layers: layers,
@@ -867,6 +873,15 @@ impl ModelManager {
 
     fn record_activity(&self) {
         *self.last_activity.write().unwrap() = Instant::now();
+    }
+
+    /// `e`, a failed request on `model`, with what the model needs of the
+    /// GPU and what the GPU has when it was loaded past that.
+    fn explain_failure(&self, model: &str, e: anyhow::Error) -> anyhow::Error {
+        match self.models.read().unwrap().get(model).and_then(|m| m.gpu_over.clone()) {
+            Some(over) => anyhow::anyhow!("{e}. {over}"),
+            None => e,
+        }
     }
 
     /// Start a request on `model`: see [`InUse`].
@@ -1039,7 +1054,8 @@ impl ModelManager {
             Self::generate_via_batch(tx, prompt, params, &mut on_token)
         } else {
             self.generate_direct(model_name, prompt, params, encryption_key, &mut on_token)
-        };
+        }
+        .map_err(|e| self.explain_failure(model_name, e));
 
         let elapsed_us = start.elapsed().as_micros() as u64;
         match &result {
@@ -1235,7 +1251,8 @@ impl ModelManager {
             self.generate_chat_direct(
                 model_name, messages, tools, tool_choice, params, encryption_key, &mut on_token,
             )
-        };
+        }
+        .map_err(|e| self.explain_failure(model_name, e));
 
         let elapsed_us = start.elapsed().as_micros() as u64;
         match &result {
@@ -1327,7 +1344,8 @@ impl ModelManager {
             }
 
             loaded.model.generate_multimodal(messages, params, &mut on_token)
-        };
+        }
+        .map_err(|e| self.explain_failure(model_name, e));
 
         let elapsed_us = start.elapsed().as_micros() as u64;
         match &result {
@@ -2720,6 +2738,9 @@ mod gpu_budget_tests {
         weights: HashMap<&'static str, u64>,
         loads: Arc<Mutex<Vec<Load>>>,
         fails_above: u64,
+        /// Requests on a model with more than this on the GPU fail, as when
+        /// their context doesn't fit.
+        requests_fail_above: u64,
     }
 
     /// What a load asked the backend for.
@@ -2752,7 +2773,8 @@ mod gpu_budget_tests {
                 anyhow::bail!("null result from llama cpp");
             }
             self.gpu.used.fetch_add(weights, Ordering::SeqCst);
-            Ok(Box::new(GpuModel { weights, used: self.gpu.used.clone() }))
+            let fails = weights > self.requests_fail_above;
+            Ok(Box::new(GpuModel { weights, used: self.gpu.used.clone(), fails }))
         }
         fn name(&self) -> &str { "llamacpp" }
         fn gpu_shape(&self, path: &Path, _mmproj_path: Option<&Path>) -> Option<GpuShape> {
@@ -2763,6 +2785,7 @@ mod gpu_budget_tests {
     struct GpuModel {
         weights: u64,
         used: Arc<AtomicU64>,
+        fails: bool,
     }
 
     impl Drop for GpuModel {
@@ -2778,6 +2801,9 @@ mod gpu_budget_tests {
             _params: &GenerateParams,
             on_token: &mut dyn FnMut(&str) -> bool,
         ) -> anyhow::Result<GenerateResult> {
+            if self.fails {
+                anyhow::bail!("failed to create context: null reference from llama.cpp");
+            }
             on_token("x");
             Ok(GenerateResult::default())
         }
@@ -2818,10 +2844,22 @@ mod gpu_budget_tests {
         /// A GPU whose driver doesn't spill: a load that puts more than
         /// `limit` bytes on it fails.
         fn failing_above(limit: u64) -> Self {
+            Self::with_limits(limit, u64::MAX)
+        }
+
+        /// Loads that put more than `load` bytes on the GPU fail, and so do
+        /// requests on a model with more than `requests` there.
+        fn with_limits(load: u64, requests: u64) -> Self {
             let gpu = FakeGpu::new(2048 * MIB, 256 * MIB);
             let loads = Arc::new(Mutex::new(Vec::new()));
             let weights = HashMap::from([("a.gguf", A), ("b.gguf", B), ("c.gguf", C), ("big.gguf", BIG)]);
-            let backend = GpuBackend { gpu: gpu.clone(), weights, loads: loads.clone(), fails_above: limit };
+            let backend = GpuBackend {
+                gpu: gpu.clone(),
+                weights,
+                loads: loads.clone(),
+                fails_above: load,
+                requests_fail_above: requests,
+            };
             let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0).with_gpu(gpu.probe());
             // Every layer on the GPU, as on a CUDA or Vulkan build.
             mgr.default_gpu_layers = 999;
@@ -2899,6 +2937,24 @@ mod gpu_budget_tests {
         // fit in system RAM.
         assert_eq!(s.loaded(), ["big"]);
         assert_eq!(s.layers("big"), 999);
+    }
+
+    #[test]
+    fn a_request_on_a_model_loaded_past_the_gpu_says_why_when_it_fails() {
+        // The driver spills at load, but no request's context fits next to
+        // the weights.
+        let mut s = Setup::with_limits(u64::MAX, 1280 * MIB);
+        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.load("big").unwrap();
+        let err = s.mgr.generate("big", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
+        assert!(err.contains("failed to create context"), "{err}");
+        assert!(err.contains("big needs about 1.3 GB of GPU memory with a 2048-token context"), "{err}");
+        // A model that fit has nothing to add to its errors.
+        let mut s = Setup::with_limits(u64::MAX, 0);
+        s.mgr.gpu.as_mut().unwrap().spills = true;
+        s.load("a").unwrap();
+        let err = s.mgr.generate("a", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
+        assert_eq!(err, "failed to create context: null reference from llama.cpp");
     }
 
     #[test]
@@ -3039,7 +3095,7 @@ mod gpu_budget_tests {
         let dir = tempfile::tempdir().unwrap();
         let gpu = FakeGpu::new(2048 * MIB, 0);
         let weights = HashMap::from([("a.gguf", A), ("big.gguf", BIG)]);
-        let backend = GpuBackend { gpu, weights, loads: Arc::default(), fails_above: u64::MAX };
+        let backend = GpuBackend { gpu, weights, loads: Arc::default(), fails_above: u64::MAX, requests_fail_above: u64::MAX };
         let mut mgr = ModelManager::with_backends(vec![Box::new(backend)], 0);
         mgr.default_gpu_layers = 999;
         for name in ["a", "big"] {
