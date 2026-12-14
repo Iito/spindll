@@ -12,15 +12,18 @@
 //! extends it. The shared `--kv-ram-cache` budget flag also budgets MLX prefix
 //! caching, but MLX keeps that cache itself.
 //!
-//! Entries are opaque [`SeqState`] snapshots of sequence 0, taken with
-//! `LlamaContext::state_seq_get` and restored with `state_seq_set`. The
-//! restore hands llama.cpp the buffer length, so a snapshot that does not fit
-//! the context it is restored into (another model under the same name, a
-//! smaller context, a different KV type) is rejected instead of being read
-//! past its end. Snapshots are stored uncompressed: their bytes are private to
-//! `llama-cpp-2`, which is what guarantees they only ever came from llama.cpp.
+//! Entries are [`SeqBytes`] snapshots of sequence 0: the bytes llama.cpp
+//! wrote for it, which only llama.cpp can have produced (see
+//! [`super::seq_bytes`]). The restore hands llama.cpp the buffer length, so a
+//! snapshot that does not fit the context it is restored into (another model
+//! under the same name, a smaller context, a different KV type) is rejected
+//! instead of being read past its end. Snapshots are stored uncompressed.
+//!
+//! A saved conversation the budget pushes out goes to [`KvRamCache::set_spill`]'s
+//! function if one is set, which writes it to the disk tier, so a chat that
+//! comes back after many others still starts from its saved state.
 
-use llama_cpp_2::SeqState;
+use super::seq_bytes::SeqBytes;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,17 +38,11 @@ fn next_access_id() -> u64 {
 
 /// A cached KV snapshot, charged against the budget at its byte length.
 ///
-/// The cache only ever holds [`SeqState`] in production. The trait exists so
+/// The cache only ever holds [`SeqBytes`] in production. The trait exists so
 /// the LRU and budget logic can be tested without loading a model, since a
-/// `SeqState` can only be produced by a live context.
+/// `SeqBytes` restore needs a live context.
 pub trait KvSnapshot {
     fn byte_len(&self) -> usize;
-}
-
-impl KvSnapshot for SeqState {
-    fn byte_len(&self) -> usize {
-        SeqState::byte_len(self)
-    }
 }
 
 struct KvRamEntry<S> {
@@ -57,19 +54,39 @@ struct KvRamEntry<S> {
     scope: Option<String>,
     /// For a saved conversation, how many of `tokens` were its last prompt.
     prompt_len: Option<usize>,
+    /// For a saved conversation, its caller's encryption key, so that the copy
+    /// the disk tier may keep is encrypted with it.
+    key: Option<[u8; 32]>,
     /// Snapshot size in bytes.
     size_bytes: u64,
     /// Monotonic access ID for LRU ordering.
     last_used: u64,
 }
 
+/// A saved conversation the budget pushed out, for [`KvRamCache::set_spill`].
+pub struct Spilled<S = SeqBytes> {
+    pub state: Arc<S>,
+    /// The tokens its state holds.
+    pub tokens: Vec<i32>,
+    /// The scope it was saved in.
+    pub scope: String,
+    /// How many of `tokens` were its last prompt.
+    pub prompt_len: usize,
+    /// Its caller's encryption key, if it had one.
+    pub key: Option<[u8; 32]>,
+}
+
+/// What [`KvRamCache::set_spill`] calls with each conversation it pushes out.
+pub type SpillFn<S = SeqBytes> = Arc<dyn Fn(Spilled<S>) + Send + Sync>;
+
 /// In-memory LRU cache of KV snapshots.
 ///
 /// Sits in front of the disk-backed [`super::KvCache`] to eliminate all I/O on
 /// a RAM hit.
-pub struct KvRamCache<S = SeqState> {
+pub struct KvRamCache<S = SeqBytes> {
     entries: Mutex<HashMap<String, KvRamEntry<S>>>,
     max_bytes: u64,
+    spill: Option<SpillFn<S>>,
 }
 
 impl KvRamCache {
@@ -120,7 +137,7 @@ impl KvRamCache {
 }
 
 /// The key of a saved conversation: its scope and the tokens it holds.
-fn conversation_key(scope: &str, tokens: &[i32]) -> String {
+pub(crate) fn conversation_key(scope: &str, tokens: &[i32]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"conversation\x00");
     hasher.update(scope.as_bytes());
@@ -150,7 +167,20 @@ impl<S: KvSnapshot> KvRamCache<S> {
         Self {
             entries: Mutex::new(HashMap::new()),
             max_bytes,
+            spill: None,
         }
+    }
+
+    /// Hand each saved conversation the budget pushes out to `spill`, called
+    /// outside the cache's lock. An entry that is replaced, removed or cleared
+    /// isn't handed over.
+    pub fn set_spill(&mut self, spill: SpillFn<S>) {
+        self.spill = Some(spill);
+    }
+
+    /// Whether conversations this cache can't keep go somewhere else.
+    pub fn can_spill(&self) -> bool {
+        self.spill.is_some()
     }
 
     /// Look up a cached entry. Returns `(snapshot, token IDs)` on hit,
@@ -201,35 +231,51 @@ impl<S: KvSnapshot> KvRamCache<S> {
     /// Insert a snapshot, evicting LRU entries if the budget would be exceeded.
     /// A snapshot larger than the whole budget is skipped.
     pub fn insert(&self, hash: &str, state: S, tokens: &[i32]) {
-        self.insert_entry(hash, None, None, state, tokens);
+        self.insert_entry(hash, None, None, None, state, tokens);
     }
 
     /// [`Self::insert`] for a saved prompt, which [`Self::lookup_best`] also
     /// finds in `scope`.
     pub fn insert_in_scope(&self, hash: &str, scope: &str, state: S, tokens: &[i32]) {
-        self.insert_entry(hash, Some(scope), None, state, tokens);
+        self.insert_entry(hash, Some(scope), None, None, state, tokens);
     }
 
     /// Insert a saved conversation, which [`Self::lookup_best`] finds in
     /// `scope`: the state of a context holding `tokens`, of which the first
     /// `prompt_len` were its last prompt and the rest that prompt's reply.
-    /// Saving the same tokens again in the same scope replaces the entry.
-    pub fn insert_conversation(&self, scope: &str, state: S, tokens: &[i32], prompt_len: usize) {
-        self.insert_entry(&conversation_key(scope, tokens), Some(scope), Some(prompt_len), state, tokens);
+    /// `key` is the caller's encryption key, for the disk tier's copy, if the
+    /// budget pushes the conversation out. Saving the same tokens again in the
+    /// same scope replaces the entry.
+    pub fn insert_conversation(&self, scope: &str, state: S, tokens: &[i32], prompt_len: usize, key: Option<[u8; 32]>) {
+        self.insert_entry(&conversation_key(scope, tokens), Some(scope), Some(prompt_len), key, state, tokens);
     }
 
-    fn insert_entry(&self, hash: &str, scope: Option<&str>, prompt_len: Option<usize>, state: S, tokens: &[i32]) {
+    fn insert_entry(
+        &self,
+        hash: &str,
+        scope: Option<&str>,
+        prompt_len: Option<usize>,
+        key: Option<[u8; 32]>,
+        state: S,
+        tokens: &[i32],
+    ) {
         let size = state.byte_len() as u64;
 
         if size > self.max_bytes {
-            tracing::debug!("kv ram cache: entry too large for budget, skipping");
+            // A conversation too large for the budget goes straight on.
+            if let (Some(spill), Some(scope), Some(prompt_len)) = (&self.spill, scope, prompt_len) {
+                let (state, tokens, scope) = (Arc::new(state), tokens.to_vec(), scope.to_string());
+                spill(Spilled { state, tokens, scope, prompt_len, key });
+            } else {
+                tracing::debug!("kv ram cache: entry too large for budget, skipping");
+            }
             return;
         }
 
         let mut entries = self.entries.lock().unwrap();
         // Remove existing entry for this key (if any) before eviction accounting.
         entries.remove(hash);
-        Self::evict_for(&mut entries, self.max_bytes, size);
+        let evicted = Self::evict_for(&mut entries, self.max_bytes, size);
 
         tracing::debug!(
             hash = &hash[..hash.len().min(12)],
@@ -243,10 +289,19 @@ impl<S: KvSnapshot> KvRamCache<S> {
                 tokens: tokens.to_vec(),
                 scope: scope.map(str::to_string),
                 prompt_len,
+                key,
                 size_bytes: size,
                 last_used: next_access_id(),
             },
         );
+        drop(entries);
+        if let Some(spill) = &self.spill {
+            for entry in evicted {
+                if let (Some(scope), Some(prompt_len)) = (entry.scope, entry.prompt_len) {
+                    spill(Spilled { state: entry.state, tokens: entry.tokens, scope, prompt_len, key: entry.key });
+                }
+            }
+        }
     }
 
     /// Returns `(entry_count, used_bytes, max_bytes)`.
@@ -265,22 +320,25 @@ impl<S: KvSnapshot> KvRamCache<S> {
         entries.values().map(|e| e.size_bytes).sum()
     }
 
-    fn evict_for(entries: &mut HashMap<String, KvRamEntry<S>>, max_bytes: u64, needed: u64) {
+    /// Drop least recently used entries until `needed` more bytes fit, and
+    /// return them.
+    fn evict_for(entries: &mut HashMap<String, KvRamEntry<S>>, max_bytes: u64, needed: u64) -> Vec<KvRamEntry<S>> {
+        let mut evicted = Vec::new();
         loop {
             let used = Self::total_bytes(entries);
             if used + needed <= max_bytes {
-                return;
+                return evicted;
             }
             let lru = entries
                 .iter()
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone());
-            match lru {
-                Some(key) => {
+            match lru.and_then(|key| entries.remove_entry(&key)) {
+                Some((key, entry)) => {
                     tracing::debug!(hash = &key[..key.len().min(12)], "kv ram cache: evicting");
-                    entries.remove(&key);
+                    evicted.push(entry);
                 }
-                None => return,
+                None => return evicted,
             }
         }
     }
@@ -290,7 +348,7 @@ impl<S: KvSnapshot> KvRamCache<S> {
 mod tests {
     use super::*;
 
-    /// Stand-in for `SeqState`, which only a live context can produce.
+    /// Stand-in for `SeqBytes`, whose restore needs a live context.
     #[derive(Debug, PartialEq)]
     struct FakeState(Vec<u8>);
 
@@ -306,6 +364,67 @@ mod tests {
 
     fn cache(max_bytes: u64) -> KvRamCache<FakeState> {
         KvRamCache::new(max_bytes)
+    }
+
+    /// What a test's spill function was handed.
+    type Handed = Arc<Mutex<Vec<Spilled<FakeState>>>>;
+
+    /// A cache whose spill function records what it's handed.
+    fn spilling(max_bytes: u64) -> (KvRamCache<FakeState>, Handed) {
+        let spilled = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&spilled);
+        let mut cache = cache(max_bytes);
+        cache.set_spill(Arc::new(move |s| sink.lock().unwrap().push(s)));
+        (cache, spilled)
+    }
+
+    #[test]
+    fn a_conversation_pushed_out_goes_to_the_spill_function() {
+        let (cache, spilled) = spilling(256);
+        cache.insert_conversation("s", make_state(128), &[1, 2, 3], 2, Some([7; 32]));
+        cache.insert_in_scope("prompt", "s", make_state(64), &[1, 2]);
+        // Needs 128 more bytes: the oldest entry, the first conversation, goes.
+        cache.insert_conversation("s", make_state(128), &[4, 5, 6], 2, None);
+
+        let spilled = spilled.lock().unwrap();
+        assert_eq!(spilled.len(), 1);
+        assert_eq!(spilled[0].tokens, vec![1, 2, 3]);
+        assert_eq!(spilled[0].scope, "s");
+        assert_eq!(spilled[0].prompt_len, 2);
+        assert_eq!(spilled[0].key, Some([7; 32]), "the caller's key goes with it");
+        assert_eq!(*spilled[0].state, make_state(128));
+    }
+
+    #[test]
+    fn only_conversations_the_budget_pushes_out_are_spilled() {
+        let (cache, spilled) = spilling(256);
+        cache.insert_in_scope("prompt", "s", make_state(128), &[1, 2]);
+        cache.insert("exact", make_state(64), &[3]);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2, None);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2, None);
+        // Takes the whole budget, so everything else goes.
+        cache.insert_conversation("s", make_state(256), &[9, 9, 9], 2, None);
+        let tokens: Vec<Vec<i32>> = spilled.lock().unwrap().iter().map(|s| s.tokens.clone()).collect();
+        assert_eq!(tokens, vec![vec![1, 2, 3]], "a saved prompt, an exact entry or a replaced copy isn't spilled");
+
+        let found = cache.lookup_best("s", 1, shared(&[9, 9, 9])).unwrap();
+        cache.remove(&found.key);
+        cache.insert_conversation("s", make_state(64), &[4, 4, 4], 2, None);
+        cache.clear();
+        assert_eq!(spilled.lock().unwrap().len(), 1, "a removed or cleared entry isn't spilled");
+    }
+
+    #[test]
+    fn a_conversation_larger_than_the_budget_goes_straight_to_the_spill_function() {
+        let (cache, spilled) = spilling(256);
+        assert!(cache.can_spill());
+        cache.insert_conversation("s", make_state(512), &[1, 2, 3], 2, None);
+        cache.insert_in_scope("prompt", "s", make_state(512), &[1, 2]);
+        assert_eq!(cache.stats().0, 0, "neither is kept in memory");
+        let spilled = spilled.lock().unwrap();
+        assert_eq!(spilled.len(), 1, "only the conversation goes on");
+        assert_eq!(*spilled[0].state, make_state(512));
+        assert!(!KvRamCache::<FakeState>::new(256).can_spill());
     }
 
     #[test]
@@ -429,7 +548,7 @@ mod tests {
     fn lookup_best_picks_the_entry_sharing_the_most_with_the_prompt() {
         let cache = cache(1_048_576);
         cache.insert_in_scope("short", "s", make_state(8), &[1, 2]);
-        cache.insert_conversation("s", make_state(8), &[1, 2, 3, 9], 3);
+        cache.insert_conversation("s", make_state(8), &[1, 2, 3, 9], 3, None);
         cache.insert_in_scope("off", "s", make_state(8), &[7, 7, 7, 7]);
 
         let found = cache.lookup_best("s", 1, shared(&[1, 2, 3, 4])).unwrap();
@@ -485,20 +604,20 @@ mod tests {
     #[test]
     fn a_conversation_is_keyed_by_its_scope_and_tokens() {
         let cache = cache(1_048_576);
-        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2);
-        cache.insert_conversation("s", make_state(128), &[1, 2, 3], 3);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2, None);
+        cache.insert_conversation("s", make_state(128), &[1, 2, 3], 3, None);
         assert_eq!(cache.stats().0, 1, "the same tokens saved again replace the entry");
         assert_eq!(cache.lookup_best("s", 1, shared(&[1, 2, 3])).unwrap().prompt_len, Some(3));
 
-        cache.insert_conversation("s", make_state(64), &[1, 2, 4], 2);
-        cache.insert_conversation("t", make_state(64), &[1, 2, 3], 2);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 4], 2, None);
+        cache.insert_conversation("t", make_state(64), &[1, 2, 3], 2, None);
         assert_eq!(cache.stats(), (3, 128 + 64 + 64, 1_048_576));
     }
 
     #[test]
     fn remove_drops_an_entry_and_its_bytes() {
         let cache = cache(1_048_576);
-        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2);
+        cache.insert_conversation("s", make_state(64), &[1, 2, 3], 2, None);
         cache.insert_in_scope("prompt", "s", make_state(32), &[1, 2]);
 
         let found = cache.lookup_best("s", 1, shared(&[1, 2, 3, 4])).unwrap();

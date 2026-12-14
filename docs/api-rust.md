@@ -43,7 +43,9 @@ manager.set_warm_up(true);
 // llama.cpp context between requests, and a request reads only what follows
 // the longest prefix (16 tokens or more) it shares with the request before.
 // With the in-memory KV cache on (above), a conversation another one replaces
-// is saved there, and picked up again when it comes back.
+// is saved there, and picked up again when it comes back. With the disk tier on
+// too, one the in-memory cache pushes out is written to disk in the background
+// and comes back from there.
 // GenerateResult::cached_tokens says how many it kept. Turn it off with:
 // manager.set_prefix_reuse(false);
 

@@ -19,6 +19,7 @@ pub mod ranker;
 pub mod reasoning;
 pub mod residency;
 pub mod scorer;
+pub mod seq_bytes;
 pub mod streaming;
 pub mod tools;
 
@@ -34,6 +35,7 @@ pub use ram_cache::RamCache;
 pub use ranker::{Ranker, RankerInfo};
 pub use residency::{ensure_loaded, resident_key};
 pub use scorer::{Scorer, ScorerConfig};
+pub use seq_bytes::SeqBytes;
 pub use streaming::{GenerateParams, GenerateResult};
 pub use tools::{ToolCall, ToolChoice, ToolSpec};
 
