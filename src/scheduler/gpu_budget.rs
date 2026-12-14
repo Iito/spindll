@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
+
+//! What a model takes on a discrete GPU, so the model manager can make room
+//! there before a load.
+//!
+//! On Apple Silicon the GPU shares system RAM, which the RAM budget in
+//! [`super::budget`] covers. A discrete GPU has its own memory, and llama.cpp
+//! doesn't refuse a model that doesn't fit in it: the load fails without a
+//! reason, or on Windows the driver spills the model into system RAM. On an
+//! RTX 3080 (10 GB), gemma2:9b loaded next to llama3.1:8b ran at 6.2 tokens/s,
+//! against 90 alone.
+
+/// Kept free on the GPU on top of what other programs use: llama.cpp and the
+/// GPU's math libraries allocate some buffers only once a request runs.
+pub const MARGIN: u64 = 512 << 20;
+
+/// Tokens llama.cpp computes at once, its default n_ubatch, which spindll
+/// keeps. The compute buffer holds a row of logits for each of them.
+const UBATCH: u64 = 512;
+
+/// Activations and attention scratch per token of context, on top of the
+/// logits. Metal measures about 1 KiB; the rest is room for a backend that
+/// runs attention without flash attention.
+const SCRATCH_PER_TOKEN: u64 = 8 * 1024;
+
+/// The numbers that set a model's size on the GPU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuShape {
+    /// Bytes of weights: the model file, and a vision projector's.
+    pub weights: u64,
+    /// Repeating layers, the ones `gpu_layers` counts.
+    pub n_layer: u32,
+    /// KV cache bytes per token of context, all layers together.
+    pub kv_bytes_per_token: u64,
+    /// Vocabulary size: the compute buffer holds a logit for each entry.
+    pub n_vocab: u32,
+    /// The context it was trained for, which caps the one it gets (0 if
+    /// unknown).
+    pub n_ctx_train: u32,
+}
+
+/// The smallest context the backends give a model.
+pub const MIN_CTX: u32 = 512;
+
+impl GpuShape {
+    /// The context a load asking for `requested` tokens gets, as the llama.cpp
+    /// backend resolves it: capped at the trained length, at least
+    /// [`MIN_CTX`]. An automatic one (`0`) counts at its smallest here; it
+    /// gets sized to the room the model finds.
+    pub fn context(&self, requested: u32) -> u32 {
+        let train = if self.n_ctx_train == 0 { u32::MAX } else { self.n_ctx_train };
+        requested.min(train).max(MIN_CTX)
+    }
+
+    /// Bytes the model takes on the GPU with `gpu_layers` of its layers there
+    /// and an `n_ctx`-token context. Layers left on the CPU keep their share
+    /// of the weights and the KV cache in system RAM.
+    pub fn bytes(&self, n_ctx: u32, gpu_layers: u32) -> u64 {
+        if gpu_layers == 0 {
+            return 0;
+        }
+        let n_layer = u64::from(self.n_layer.max(1));
+        let on_gpu = u64::from(gpu_layers).min(n_layer);
+        let layers = self
+            .weights
+            .saturating_add(self.kv_bytes_per_token.saturating_mul(n_ctx.into()));
+        let share = u128::from(layers) * u128::from(on_gpu) / u128::from(n_layer);
+        (share as u64).saturating_add(self.compute_bytes(n_ctx))
+    }
+
+    /// llama.cpp's compute buffer: logits for a full micro-batch, and
+    /// scratch that grows with the context.
+    fn compute_bytes(&self, n_ctx: u32) -> u64 {
+        self.logits_bytes() + u64::from(n_ctx) * SCRATCH_PER_TOKEN
+    }
+
+    /// The part of the compute buffer that doesn't depend on the context.
+    pub fn logits_bytes(&self) -> u64 {
+        u64::from(self.n_vocab) * UBATCH * 4
+    }
+}
+
+/// Bytes in GB (2^30, as the rest of spindll's messages count them), for
+/// the error a model too big for the GPU gets.
+pub fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    // Qwen2.5-0.5B, as llama.cpp reported it on Metal: 24 layers, 12 KiB of
+    // KV cache per token, 151,936 tokens, a 306 MiB compute buffer at 2048
+    // tokens of context.
+    const QWEN_05B: GpuShape = GpuShape {
+        weights: 397_807_936,
+        n_layer: 24,
+        kv_bytes_per_token: 12 * 1024,
+        n_vocab: 151_936,
+        n_ctx_train: 32_768,
+    };
+
+    #[test]
+    fn a_model_on_the_gpu_takes_weights_kv_cache_and_compute() {
+        let bytes = QWEN_05B.bytes(2048, 999);
+        let kv = 24 * MIB;
+        let logits = 151_936 * 512 * 4;
+        assert_eq!(bytes, 397_807_936 + kv + logits + 2048 * 8 * 1024);
+        // llama.cpp measured 374 MiB of weights, 24 MiB of KV cache and a
+        // 306 MiB compute buffer: 704 MiB. The estimate stays above it.
+        assert!(bytes > 704 * MIB && bytes < 740 * MIB, "{}", bytes / MIB);
+    }
+
+    #[test]
+    fn layers_left_on_the_cpu_take_their_share_off_the_gpu() {
+        let all = QWEN_05B.bytes(4096, 24);
+        let half = QWEN_05B.bytes(4096, 12);
+        let compute = QWEN_05B.logits_bytes() + 4096 * 8 * 1024;
+        assert_eq!(half - compute, (all - compute) / 2);
+        // More layers than the model has means all of them.
+        assert_eq!(QWEN_05B.bytes(4096, 999), all);
+    }
+
+    #[test]
+    fn a_model_kept_on_the_cpu_takes_nothing() {
+        assert_eq!(QWEN_05B.bytes(4096, 0), 0);
+    }
+
+    #[test]
+    fn a_shape_without_layers_counts_as_one() {
+        let shape = GpuShape { weights: 1000, n_layer: 0, kv_bytes_per_token: 1, n_vocab: 0, n_ctx_train: 0 };
+        assert_eq!(shape.bytes(10, 999), 1010 + 10 * 8 * 1024);
+    }
+
+    #[test]
+    fn a_context_is_capped_at_the_trained_length() {
+        assert_eq!(QWEN_05B.context(8192), 8192);
+        assert_eq!(QWEN_05B.context(131_072), 32_768);
+        assert_eq!(QWEN_05B.context(100), 512);
+        // Automatic: the smallest, until the model's room is known.
+        assert_eq!(QWEN_05B.context(0), 512);
+        let unknown = GpuShape { n_ctx_train: 0, ..QWEN_05B };
+        assert_eq!(unknown.context(131_072), 131_072);
+    }
+
+    #[test]
+    fn gigabytes_count_like_the_rest_of_spindll() {
+        // An RTX 3080's 10 GB, as CUDA reports it.
+        assert_eq!(gigabytes(10_737_418_240), "10.0 GB");
+        assert_eq!(gigabytes(0), "0.0 GB");
+    }
+}
