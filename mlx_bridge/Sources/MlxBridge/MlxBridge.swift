@@ -1197,7 +1197,7 @@ public func mlxChatGenerate(
 
                 // The reply is complete, so the caller can end its response
                 // now rather than after the save below, which for a long chat
-                // writes hundreds of MB to disk: 1.1 to 1.8 s for Llama 3.1 8B
+                // writes hundreds of MB to disk: 0.5 to 1.5 s for Llama 3.1 8B
                 // at 5,000 tokens. The next request still finds the saved
                 // chat, because it can't start on this container until the
                 // save is done.
