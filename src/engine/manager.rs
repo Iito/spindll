@@ -101,6 +101,9 @@ pub struct LoadedModel {
     /// past that: a request whose context the GPU can't hold fails, since
     /// contexts are made per request, and its error says why.
     gpu_over: Option<String>,
+    /// The batch scheduler's slots (0 if no scheduler). Its context holds
+    /// `n_ctx` tokens for each.
+    pub scheduler_slots: usize,
     /// When it last started or finished a request, for LRU eviction.
     pub last_used: RwLock<Instant>,
     /// Requests it is running now: a busy model isn't idle, however long ago
@@ -286,7 +289,7 @@ fn planned_load_weight_bytes(model_weight: u64, scheduler_weight: u64) -> u64 {
 fn loaded_model_memory_bytes(m: &LoadedModel) -> u64 {
     m.size_bytes
         + m.scheduler_size_bytes
-        + m.model.kv_bytes_per_token() * m.n_ctx as u64
+        + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
 }
 
 /// Bumps `active_requests` for the lifetime of an inference call.
@@ -832,6 +835,14 @@ impl ModelManager {
                 .saturating_sub(ask.shape.logits_bytes());
             load_budget = load_budget.min(for_context.max(1));
         }
+        // The scheduler's context holds n_ctx tokens for each slot, so an
+        // n_ctx sized from the budget shares the room left after the weights
+        // between them.
+        let load_budget = if self.batch_slots > 1 && format == ModelFormat::Gguf {
+            file_size + load_budget.saturating_sub(file_size) / self.batch_slots as u64
+        } else {
+            load_budget
+        };
 
         let load_params = BackendLoadParams {
             n_ctx: load_ctx,
@@ -915,7 +926,8 @@ impl ModelManager {
             None
         };
 
-        let scheduler_size_bytes = if batch_tx.is_some() { size_bytes } else { 0 };
+        let scheduler_slots = if batch_tx.is_some() { self.batch_slots } else { 0 };
+        let scheduler_size_bytes = scheduler_weight_bytes(&format, size_bytes, scheduler_slots);
         let gpu_bytes = gpu_ask.as_ref().map_or(0, |ask| {
             // An MLX model's KV cache grows with what it holds, and an
             // automatic context leaves it its trained length: it counts at
@@ -938,6 +950,7 @@ impl ModelManager {
             scheduler_size_bytes,
             gpu_bytes,
             gpu_over,
+            scheduler_slots,
             last_used: RwLock::new(Instant::now()),
             in_flight: Arc::default(),
             gpu_layers: layers,
