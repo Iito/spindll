@@ -17,6 +17,7 @@ use crate::backend::llamacpp::{GpuMemory, LlamaCppModel};
 use crate::backend::{BackendLoadParams, BackendModel, InferenceBackend};
 use crate::model_store::registry::ModelFormat;
 use crate::scheduler::gpu_budget::{self, gigabytes, GpuShape};
+use crate::scheduler::budget::ContextRoom;
 
 use super::batch::{BatchEvent, BatchRequest, BatchScheduler};
 use super::kv_cache::{KvCache, spill_into};
@@ -272,6 +273,10 @@ pub struct ModelManager {
     /// The GPU's budget: a discrete GPU's memory, or on a Mac Metal's
     /// recommended part of RAM. `None` without either.
     gpu: Option<GpuBudget>,
+    /// The budget's room for contexts that GGUF requests open beside their
+    /// model's own, kept current as models load and go. None without a
+    /// budget.
+    context_room: Option<Arc<ContextRoom>>,
 }
 
 fn scheduler_weight_bytes(format: &ModelFormat, model_weight: u64, batch_slots: usize) -> u64 {
@@ -375,6 +380,7 @@ impl ModelManager {
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
             gpu: GpuBudget::detect(),
+            context_room: Some(Arc::new(ContextRoom::new(memory_budget))),
         })
     }
 
@@ -400,6 +406,7 @@ impl ModelManager {
             watchers: Mutex::new(HashMap::new()),
             batch_threads: Mutex::new(Vec::new()),
             gpu: None,
+            context_room: (memory_budget > 0).then(|| Arc::new(ContextRoom::new(memory_budget))),
         }
     }
 
@@ -462,6 +469,14 @@ impl ModelManager {
         self.memory_budget
     }
 
+    /// Give the context room what the budget has left after the loaded
+    /// models. Call it with the models' lock released.
+    fn refresh_context_room(&self) {
+        if let Some(room) = &self.context_room {
+            room.set_spare(self.memory_budget.saturating_sub(self.total_loaded_bytes()));
+        }
+    }
+
     /// Evict by (priority, LRU) until `needed` bytes fit, sparing models of
     /// a higher priority than `priority`: a load that can't fit next to those
     /// fails before evicting anything. Returns reload specs for any evicted
@@ -512,6 +527,7 @@ impl ModelManager {
     /// there is one. Returns its reload spec if it has `idle_reload` set.
     fn evict(&self, victim: &str) -> Option<PendingReload> {
         let model = self.models.write().unwrap().remove(victim)?;
+        self.refresh_context_room();
         if let Some(cache) = &self.ram_cache {
             cache.warm(victim, &model.file_path);
         }
@@ -862,6 +878,9 @@ impl ModelManager {
         let model = backend.load_model(path, load_params).map_err(explain)?;
         if let Some(llama) = model.as_any().downcast_ref::<LlamaCppModel>() {
             llama.set_prefix_reuse(self.prefix_reuse);
+            if let Some(room) = &self.context_room {
+                llama.set_context_room(room.clone());
+            }
         }
         if self.warm_up {
             let started = Instant::now();
@@ -966,6 +985,7 @@ impl ModelManager {
         };
 
         self.models.write().unwrap().insert(name.to_string(), loaded);
+        self.refresh_context_room();
         self.record_activity();
         Ok(())
     }
@@ -1025,6 +1045,7 @@ impl ModelManager {
             .unwrap()
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("model '{name}' not loaded"))?;
+        self.refresh_context_room();
         if let Some(cache) = &self.ram_cache {
             cache.warm(name, &removed.file_path);
         }
@@ -1303,6 +1324,7 @@ impl ModelManager {
         let Some(caches) = caches else {
             return llama.generate_fresh(prompt, params, on_token);
         };
+        let _turn = llama.fresh_turn();
         // n_batch == n_ctx so prefill batches always fit. Default n_batch=512
         // hits GGML_ASSERT and crashes on prompts longer than 512 tokens.
         let ctx_params = LlamaContextParams::default()
