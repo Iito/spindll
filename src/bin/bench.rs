@@ -85,7 +85,7 @@ fn read_usage(usage: &serde_json::Value) -> (Option<u32>, Option<u32>, Option<u3
 /// first token. None without the server's prompt count.
 fn prefill_tok_per_sec(r: &RunResult) -> Option<f64> {
     let read = r.prompt_tokens?.saturating_sub(r.cached_tokens.unwrap_or(0));
-    (read > 0 && r.ttft_ms > 0.0).then(|| read as f64 / (r.ttft_ms / 1000.0))
+    (read > 0 && r.ttft_ms > 0.0).then_some(read as f64 / (r.ttft_ms / 1000.0))
 }
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
