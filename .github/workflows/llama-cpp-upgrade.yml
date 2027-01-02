@@ -2,6 +2,8 @@
 #
 # What it does, once a day (and on manual dispatch):
 #   1. Compare the locked `llama-cpp-2` version against the latest stable on crates.io.
+#      While it comes from git, ahead of crates.io, only a release that isn't
+#      older counts, and the bump takes it back to crates.io.
 #   2. If newer, bump it on a branch and run the same gate CI uses
 #      (`cargo test` + `cargo clippy -D warnings`), building llama.cpp from source.
 #   3. Open a PR against `main`:
@@ -73,10 +75,17 @@ jobs:
               | jq -r '.crate.max_stable_version')
           fi
 
-          echo "Current locked: $CURRENT"
+          FROM_GIT=false
+          if grep -A2 '^name = "llama-cpp-2"' Cargo.lock | grep -q '^source = "git+'; then
+            FROM_GIT=true
+          fi
+          OLDEST=$(printf '%s\n' "$CURRENT" "$LATEST" | sort -V | head -n1)
+
+          echo "Current locked: $CURRENT (from git: $FROM_GIT)"
           echo "Latest stable:  $LATEST"
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "from_git=$FROM_GIT" >> "$GITHUB_OUTPUT"
 
           if [ -z "$LATEST" ] || [ "$LATEST" = "null" ]; then
             echo "::error::Could not resolve latest llama-cpp-2 version from crates.io."
@@ -94,8 +103,11 @@ jobs:
             echo "class=minor-major" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "$CURRENT" = "$LATEST" ]; then
+          if [ "$CURRENT" = "$LATEST" ] && [ "$FROM_GIT" = false ]; then
             echo "::notice::llama-cpp-2 already at $CURRENT — nothing to do."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$CURRENT" != "$LATEST" ] && [ "$LATEST" = "$OLDEST" ] && [ -z "${FORCE_VERSION:-}" ]; then
+            echo "::notice::llama-cpp-2 $CURRENT is newer than crates.io's $LATEST — nothing to do."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
           elif git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
             echo "::notice::Branch $BRANCH already exists — bump already proposed. Skipping."
@@ -122,10 +134,16 @@ jobs:
         env:
           LATEST: ${{ steps.ver.outputs.latest }}
           CLASS: ${{ steps.ver.outputs.class }}
+          FROM_GIT: ${{ steps.ver.outputs.from_git }}
         run: |
           set -euo pipefail
 
-          if [ "$CLASS" = "minor-major" ]; then
+          if [ "$FROM_GIT" = true ]; then
+            # Back to crates.io, without the comment that says why they left it.
+            sed -i -E "s/^(llama-cpp-(sys-)?2[[:space:]]*=[[:space:]]*)\{ git = .*/\1\"${LATEST%.*}\"/" Cargo.toml
+            sed -i '/^# From git for llama\.cpp/,/^# carries this llama\.cpp/d' Cargo.toml
+            cargo metadata --format-version 1 > /dev/null # locks the new source
+          elif [ "$CLASS" = "minor-major" ]; then
             # A new minor/major is outside the current Cargo.toml requirement;
             # widen the requirement to the new major.minor before updating the lock.
             NEW_MM="${LATEST%.*}"
@@ -168,8 +186,11 @@ jobs:
           VERIFY: ${{ steps.verify.outcome }}
           SP_CURRENT: ${{ steps.bump.outputs.sp_current }}
           SP_NEW: ${{ steps.bump.outputs.sp_new }}
+          FROM_GIT: ${{ steps.ver.outputs.from_git }}
         run: |
           set -euo pipefail
+
+          if [ "$FROM_GIT" = true ]; then CURRENT="$CURRENT (git)"; fi
 
           if git diff --quiet; then
             echo "::notice::No file changes after bump — skipping PR."
