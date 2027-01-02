@@ -922,12 +922,13 @@ impl ModelManager {
 
             let sched_backend = crate::backend::llamacpp::shared_backend();
             let sched_model = llama.shared_model();
+            let fill_gaps = llama.extra_tokens_are_cheap();
 
             let thread = std::thread::Builder::new()
                 .name(format!("batch-{model_name}"))
                 .spawn(move || {
                     if let Err(e) =
-                        BatchScheduler::run(&sched_model, sched_backend, n_ctx, max_seq, rx)
+                        BatchScheduler::run(&sched_model, sched_backend, n_ctx, max_seq, fill_gaps, rx)
                     {
                         tracing::error!(model = model_name, "batch scheduler exited: {e}");
                     }
@@ -2597,6 +2598,59 @@ mod batch_slot_tests {
         // slots happen to be in order are fast now and then.
         let slowest = together.iter().copied().fold(f64::MAX, f64::min);
         assert!(slowest > 1.5 * alone, "4 requests at once get {together:.0?} tokens/s, and one alone {alone:.0}");
+    }
+
+    /// Chats that end leave free slots between busy ones, where llama.cpp would
+    /// start another pass. It compares speeds: run it with `--test-threads=1`
+    /// on an idle machine with a GPU.
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    #[cfg(target_os = "macos")]
+    fn chats_with_free_slots_between_them_are_computed_together() {
+        let path = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        assert!(path.exists(), "model not found: {}", path.display());
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.set_batch_slots(5);
+        mgr.load_model("m", &path, None).unwrap();
+        // Chats of these lengths, each on the slot of its place in the list:
+        // tokens per second of the first once the short ones have ended.
+        let speed = |lengths: &[u32]| {
+            let times: Vec<Vec<Instant>> = std::thread::scope(|s| {
+                let asked: Vec<_> = lengths
+                    .iter()
+                    .map(|&max_tokens| {
+                        let mgr = &mgr;
+                        let asked = s.spawn(move || {
+                            let params = GenerateParams { max_tokens, temperature: 0.0, ..Default::default() };
+                            let mut times = Vec::new();
+                            mgr.generate("m", "Explain in detail how a refrigerator works.", &params, None, |_| {
+                                times.push(Instant::now());
+                                true
+                            })
+                            .unwrap();
+                            times
+                        });
+                        // The next one takes the next slot.
+                        std::thread::sleep(Duration::from_millis(5));
+                        asked
+                    })
+                    .collect();
+                asked.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let longest = *lengths.iter().max().unwrap();
+            let from = lengths.iter().zip(&times).map(|(&n, t)| if n == longest { t[0] } else { *t.last().unwrap() }).max().unwrap();
+            let late: Vec<Instant> = times[0].iter().copied().filter(|&t| t > from).collect();
+            (late.len() - 1) as f64 / (*late.last().unwrap() - late[0]).as_secs_f64()
+        };
+        let tries = |lengths: &[u32]| (0..3).map(|_| speed(lengths)).collect::<Vec<f64>>();
+        let side_by_side = tries(&[120, 120]).into_iter().fold(0.0, f64::max);
+        let apart = tries(&[120, 24, 24, 24, 120]);
+        let slowest = apart.iter().copied().fold(f64::MAX, f64::min);
+        assert!(
+            slowest > 0.7 * side_by_side,
+            "two chats get {side_by_side:.0} tokens/s each side by side, and {apart:.0?} with 3 free slots between them",
+        );
     }
 
     /// `SPINDLL_IMAGE_GGUF` and `SPINDLL_IMAGE_MMPROJ` name the model and its

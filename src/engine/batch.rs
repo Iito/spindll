@@ -53,6 +53,36 @@ struct Slot {
     prefill_buf: Vec<LlamaToken>,
 }
 
+/// The longest gap between two busy slots that a batch fills: see [`gaps`].
+/// On an M4 and an M5 Max, one pass for two chats and the 6 free slots between
+/// them takes 27 to 35% less time than a pass for each chat. Metal computes
+/// more than 8 tokens another way, which costs a good deal more: filling a gap
+/// of 8 saves 15% at best, and loses 7% at worst.
+const MAX_GAP: i32 = 6;
+
+/// The token a free slot computes. Nothing reads what comes of it.
+const FILLER: LlamaToken = LlamaToken(0);
+
+/// The free slots between `busy` ones, given in order, that are worth a token
+/// of their own. llama.cpp computes the sequences of a batch in one pass only
+/// while each id is one more than the last, so every gap costs another pass.
+/// Filling one pays where an extra token is cheap. In a mixture of experts it
+/// isn't, and filling 6 slots makes a step of OLMoE take 86% longer. On a CPU
+/// it loses from the first slot on.
+fn gaps(busy: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut free = Vec::new();
+    let mut last: Option<i32> = None;
+    for id in busy {
+        if let Some(last) = last
+            && id - last - 1 <= MAX_GAP
+        {
+            free.extend(last + 1..id);
+        }
+        last = Some(id);
+    }
+    free
+}
+
 /// Multiplexes concurrent inference requests through a single llama.cpp context
 /// using per-request sequence IDs and batched forward passes.
 pub struct BatchScheduler;
@@ -64,11 +94,14 @@ impl BatchScheduler {
     /// * `slot_ctx` — the context each request gets, as it would without
     ///   slots.
     /// * `max_sequences` — number of concurrent request slots.
+    /// * `fill_gaps` — compute a token in the free slots between busy ones,
+    ///   for models where an extra token is cheap.
     pub fn run(
         model: &LlamaModel,
         backend: &LlamaBackend,
         slot_ctx: u32,
         max_sequences: usize,
+        fill_gaps: bool,
         request_rx: mpsc::Receiver<BatchRequest>,
     ) -> anyhow::Result<()> {
         let n_ctx = batch_context_tokens(slot_ctx, max_sequences)?;
@@ -85,10 +118,8 @@ impl BatchScheduler {
         let slot_ctx = ctx.n_ctx() / max_sequences.max(1) as u32;
         let vocab = model.vocab();
 
-        // Both in order of sequence id, and the lowest free id goes first.
-        // llama.cpp computes the sequences of a batch in one pass only while
-        // each id is one more than the last, and starts another pass wherever
-        // it isn't.
+        // Both in order of sequence id, and the lowest free id goes first, so
+        // the busy slots stay next to each other: see `gaps`.
         let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
         let mut free_ids: BTreeSet<i32> = (0..max_sequences as i32).collect();
         // One batch for the whole run: llama.cpp allocates each of its tokens
@@ -121,8 +152,15 @@ impl BatchScheduler {
             // (batch_index, seq_id) for every token added with logits = true
             let mut logit_map: Vec<(i32, i32)> = Vec::new();
             let mut batch_idx: i32 = 0;
+            let fillers = if fill_gaps { gaps(slots.keys().copied()) } else { Vec::new() };
+            let mut next_filler = fillers.iter().copied().peekable();
 
             for slot in slots.values_mut() {
+                while let Some(id) = next_filler.next_if(|&id| id < slot.seq_id) {
+                    if batch.add(FILLER, 0, &[id], false).is_ok() {
+                        batch_idx += 1;
+                    }
+                }
                 if !slot.prefill_buf.is_empty() {
                     // Prefill: add all prompt tokens in one go.
                     let last = slot.prefill_buf.len() - 1;
@@ -157,7 +195,11 @@ impl BatchScheduler {
             }
 
             // -- decode -------------------------------------------------------
-            if let Err(e) = ctx.decode(&mut batch) {
+            let decoded = ctx.decode(&mut batch);
+            for id in fillers {
+                let _ = ctx.clear_kv_cache_seq(Some(id as u32), None, None);
+            }
+            if let Err(e) = decoded {
                 tracing::error!("batch decode failed: {e}");
                 let ids: Vec<i32> = slots.keys().copied().collect();
                 for id in ids {
@@ -324,6 +366,23 @@ mod tests {
     #[test]
     fn zero_slots_count_as_one() {
         assert_eq!(batch_context_tokens(2048, 0).unwrap(), 2048);
+    }
+
+    #[test]
+    fn the_free_slots_between_busy_ones_are_filled() {
+        assert_eq!(gaps([0, 1, 4, 6]), [2, 3, 5]);
+        // None before the first or after the last: those cost no pass.
+        assert!(gaps([2, 3]).is_empty());
+        assert!(gaps([5]).is_empty());
+        assert!(gaps([]).is_empty());
+    }
+
+    #[test]
+    fn a_gap_too_long_to_pay_stays_free() {
+        assert_eq!(gaps([0, MAX_GAP + 1]), (1..=MAX_GAP).collect::<Vec<_>>());
+        assert!(gaps([0, MAX_GAP + 2]).is_empty());
+        // Each gap counts on its own.
+        assert_eq!(gaps([0, MAX_GAP + 2, MAX_GAP + 4]), [MAX_GAP + 3]);
     }
 
     #[test]
