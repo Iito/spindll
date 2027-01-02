@@ -261,6 +261,7 @@ The gRPC server and core engine are always compiled -- no feature flag needed fo
 - [Rust toolchain](https://rustup.rs/) (stable, edition 2024)
 - CMake (for llama.cpp compilation)
 - protoc, the Protocol Buffers compiler (for the gRPC code; `brew install protobuf` on macOS)
+- On Windows, long paths in git: run `git config --global core.longpaths true` once. Cargo checks llama.cpp out from git, and one of its paths is longer than Windows' 260 characters.
 - Only for `--features mlx` on Apple Silicon: Xcode 26.4+ (Swift 6.3, macOS 26 SDK), or Xcode 26 plus a swift.org Swift 6.3+ toolchain (found automatically, or set `TOOLCHAINS`), and the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`)
 
 ### Linux build (bare Ubuntu 24.04 or equivalent)
