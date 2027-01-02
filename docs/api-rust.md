@@ -9,6 +9,12 @@ spindll = { git = "https://github.com/Iito/spindll.git", features = ["http"] }
 
 `http` adds the HTTP server and router used below; the gRPC server is always built. On Apple Silicon, add `mlx` for the MLX backend. The server samples also need `tokio` in your own dependencies, and the router sample needs `axum` 0.8.
 
+If your app uses llama-cpp-2 itself, take it from the same commit as spindll, since an app can link only one llama.cpp:
+
+```toml
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "8057364c9055b371cd81a5a37d4b3c1cf5e7df7b" }
+```
+
 ## ModelManager
 
 The primary entry point for multi-model inference. Routes loads to the matching `InferenceBackend` by `ModelFormat` (GGUF → llama.cpp, MLX → mlx-swift-lm on Apple Silicon builds with the `mlx` feature).
