@@ -43,14 +43,11 @@ impl MemoryBudget {
         }
     }
 
-    /// Calculate the load budget for a model, accounting for scheduler overhead.
-    ///
-    /// Takes the minimum of the configured budget and available RAM, then subtracts
-    /// any scheduler overhead. This ensures the backend has accurate memory headroom
-    /// for context window sizing, and reserves space for batch scheduler threads if needed.
-    pub fn load_budget_with_scheduler(&self, scheduler_overhead: u64) -> u64 {
-        let working_budget = std::cmp::min(self.budget, self.available_ram);
-        working_budget.saturating_sub(scheduler_overhead)
+    /// What a model loading now can take: the configured budget, or the RAM
+    /// available when that's less. The backend sizes an automatic context
+    /// from it.
+    pub fn load_budget(&self) -> u64 {
+        std::cmp::min(self.budget, self.available_ram)
     }
 
     /// Check if a model of the given size can be loaded within budget.
@@ -504,33 +501,11 @@ mod tests {
         assert!(bytes.abs_diff(2944 * 1_048_576) <= 16_384, "{bytes}");
     }
 
-    // Default-mode clamp: when no explicit budget is set, load_budget_with_scheduler
-    // should clamp to min(budget, available_ram) and subtract scheduler overhead.
     #[test]
-    fn default_mode_clamps_to_available_with_scheduler_offset() {
-        let m = MemoryBudget::detect(None);
-        let scheduler_overhead = 100 * 1_048_576; // 100 MB
-
-        let load_budget = m.load_budget_with_scheduler(scheduler_overhead);
-
-        // The effective working budget is min(configured budget, available_ram).
-        // Since budget == available_ram when no explicit budget is set, we should get:
-        let expected = m.available_ram.saturating_sub(scheduler_overhead);
-        assert_eq!(load_budget, expected, "default-mode clamp must account for scheduler overhead");
-    }
-
-    // Explicit budget clamped correctly with scheduler offset: ensure that
-    // explicit budgets are clamped to available_ram before scheduler subtraction.
-    #[test]
-    fn explicit_budget_clamped_then_scheduler_offset_applied() {
-        let m = MemoryBudget::detect(Some("8G"));
-        let scheduler_overhead = 50 * 1_048_576; // 50 MB
-
-        let load_budget = m.load_budget_with_scheduler(scheduler_overhead);
-
-        // load_budget should be min(8GB, available_ram) - scheduler_overhead
-        let expected = std::cmp::min(m.budget, m.available_ram).saturating_sub(scheduler_overhead);
-        assert_eq!(load_budget, expected, "explicit budget must be clamped then scheduler-offset applied");
+    fn a_load_gets_the_budget_or_what_is_available_when_that_is_less() {
+        let memory = |budget, available_ram| MemoryBudget { total_ram: 16_000, available_ram, budget };
+        assert_eq!(memory(8_000, 12_000).load_budget(), 8_000);
+        assert_eq!(memory(8_000, 5_000).load_budget(), 5_000);
     }
 
     #[test]

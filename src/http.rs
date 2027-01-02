@@ -300,8 +300,10 @@ async fn model_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Unload from memory first if loaded.
-    let _ = state.manager.unload_model(&id);
+    // Unload from memory first if loaded. It waits for the requests a batch
+    // scheduler is running, so never on an async worker.
+    let (manager, name) = (state.manager.clone(), id.clone());
+    let _ = tokio::task::spawn_blocking(move || manager.unload_model(&name)).await;
 
     match state.store.remove(&id, false) {
         Ok(()) => Json(serde_json::json!({"status": "ok"})).into_response(),

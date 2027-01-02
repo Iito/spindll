@@ -374,7 +374,7 @@ impl InferenceBackend for LlamaCppBackend {
             room: OnceLock::new(),
             prefix_reuse: AtomicBool::new(true),
             can_trim,
-            model,
+            model: Arc::new(model),
             n_ctx,
             n_ctx_train,
             size_bytes,
@@ -512,7 +512,8 @@ pub struct LlamaCppModel {
     /// False for recurrent and hybrid models, which can't drop part of a
     /// sequence and so reuse only a prompt that extends everything held.
     can_trim: bool,
-    model: LlamaModel,
+    /// Shared with the model's batch scheduler, if it has one (`shared_model`).
+    model: Arc<LlamaModel>,
     n_ctx: u32,
     n_ctx_train: u32,
     size_bytes: u64,
@@ -529,6 +530,12 @@ pub struct LlamaCppModel {
 impl LlamaCppModel {
     pub fn llama_model(&self) -> &LlamaModel {
         &self.model
+    }
+
+    /// The loaded model, for a batch scheduler to run a context of its own on
+    /// another thread. Its memory goes once both have let go of it.
+    pub(crate) fn shared_model(&self) -> Arc<LlamaModel> {
+        Arc::clone(&self.model)
     }
 
     pub fn llama_backend(&self) -> &LlamaBackend {

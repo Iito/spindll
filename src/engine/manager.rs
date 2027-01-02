@@ -8,8 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::LlamaModel;
 use std::num::NonZeroU32;
 use tokio::task::JoinHandle;
 
@@ -92,9 +90,7 @@ pub struct LoadedModel {
     pub n_ctx_train: u32,
     /// Approximate memory footprint in bytes.
     pub size_bytes: u64,
-    /// Memory used by the batch scheduler's GGUF model copy (0 if no scheduler).
-    pub scheduler_size_bytes: u64,
-    /// What the model takes on a discrete GPU, the batch scheduler's copy
+    /// What the model takes on a discrete GPU, the batch scheduler's context
     /// included: weights, KV cache and compute buffers. 0 when it doesn't
     /// run on one.
     pub gpu_bytes: u64,
@@ -105,6 +101,8 @@ pub struct LoadedModel {
     /// The batch scheduler's slots (0 if no scheduler). Its context holds
     /// `n_ctx` tokens for each.
     pub scheduler_slots: usize,
+    /// The batch scheduler's thread, whose handle is in `batch_threads`.
+    scheduler_thread: Option<std::thread::ThreadId>,
     /// When it last started or finished a request, for LRU eviction.
     pub last_used: RwLock<Instant>,
     /// Requests it is running now: a busy model isn't idle, however long ago
@@ -206,8 +204,9 @@ struct GpuAsk {
     priority: EvictionPriority,
     /// The context the model is counted with.
     n_ctx: u32,
-    /// A batch scheduler's copy of the weights comes too.
-    scheduler: bool,
+    /// Its batch slots, with a context of that size each (0 without a batch
+    /// scheduler).
+    slots: usize,
     /// The layers it asks for: every one of them unless set.
     layers: u32,
     /// Set by hand, with `--gpu-layers` or in the load request: kept even
@@ -220,11 +219,7 @@ struct GpuAsk {
 impl GpuAsk {
     /// Bytes on the GPU with `layers` of the model's layers there.
     fn bytes(&self, layers: u32) -> u64 {
-        if self.scheduler {
-            self.shape.bytes_with_scheduler(self.n_ctx, layers)
-        } else {
-            self.shape.bytes(self.n_ctx, layers)
-        }
+        self.shape.bytes_with_slots(self.n_ctx, self.slots, layers)
     }
 }
 
@@ -279,22 +274,8 @@ pub struct ModelManager {
     context_room: Option<Arc<ContextRoom>>,
 }
 
-fn scheduler_weight_bytes(format: &ModelFormat, model_weight: u64, batch_slots: usize) -> u64 {
-    if batch_slots > 0 && *format == ModelFormat::Gguf {
-        model_weight
-    } else {
-        0
-    }
-}
-
-fn planned_load_weight_bytes(model_weight: u64, scheduler_weight: u64) -> u64 {
-    model_weight + scheduler_weight
-}
-
 fn loaded_model_memory_bytes(m: &LoadedModel) -> u64 {
-    m.size_bytes
-        + m.scheduler_size_bytes
-        + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
+    m.size_bytes + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
 }
 
 /// Bumps `active_requests` for the lifetime of an inference call.
@@ -523,15 +504,16 @@ impl ModelManager {
         }
     }
 
-    /// Unload `victim` to make room. Its file goes to the RAM cache when
-    /// there is one. Returns its reload spec if it has `idle_reload` set.
+    /// Unload `victim` to make room, its memory free once this returns. Its
+    /// file goes to the RAM cache when there is one. Returns its reload spec
+    /// if it has `idle_reload` set.
     fn evict(&self, victim: &str) -> Option<PendingReload> {
         let model = self.models.write().unwrap().remove(victim)?;
         self.refresh_context_room();
         if let Some(cache) = &self.ram_cache {
             cache.warm(victim, &model.file_path);
         }
-        model.idle_reload.map(|d| PendingReload {
+        let reload = model.idle_reload.map(|d| PendingReload {
             name: victim.to_string(),
             path: model.file_path.clone(),
             digest: model.digest.clone(),
@@ -540,19 +522,23 @@ impl ModelManager {
             idle_reload: d,
             #[cfg(feature = "vision")]
             mmproj_path: model.mmproj_path.clone(),
-        })
+        });
+        self.free(victim, model);
+        reload
     }
 
-    /// Wait, up to 10 s, for an evicted model's batch scheduler to end and
-    /// free its copy of the model. It ends once its request channel closes
-    /// and the requests it is running finish.
-    fn join_scheduler(&self, name: &str) {
-        let thread_name = format!("batch-{name}");
+    /// Free `model`, just taken out of `models`. Its batch scheduler shares
+    /// it, so its memory stays taken until that ends: once its request
+    /// channel closes and the requests it is running finish. This waits for
+    /// it, up to 10 s.
+    fn free(&self, name: &str, model: LoadedModel) {
+        let scheduler = model.scheduler_thread;
+        drop(model);
         let handle = {
             let mut threads = self.batch_threads.lock().unwrap();
             threads
                 .iter()
-                .position(|t| t.thread().name() == Some(thread_name.as_str()))
+                .position(|t| Some(t.thread().id()) == scheduler)
                 .map(|i| threads.swap_remove(i))
         };
         let Some(handle) = handle else { return };
@@ -563,7 +549,7 @@ impl ModelManager {
         if handle.is_finished() {
             let _ = handle.join();
         } else {
-            tracing::warn!(model = name, "an evicted model's batch scheduler is still running a request");
+            tracing::warn!(model = name, "an unloaded model's batch scheduler is still running a request");
             self.batch_threads.lock().unwrap().push(handle);
         }
     }
@@ -645,7 +631,6 @@ impl ModelManager {
         for victim in victims {
             tracing::warn!(model = %victim, loading = name, "evicting model to make room on the GPU");
             pending.extend(self.evict(&victim));
-            self.join_scheduler(&victim);
         }
 
         // Other programs may have taken more of the GPU since it was measured:
@@ -680,7 +665,6 @@ impl ModelManager {
             };
             tracing::warn!(model = %victim, loading = name, free, "evicting model: other programs hold more of the GPU");
             pending.extend(self.evict(&victim));
-            self.join_scheduler(&victim);
         }
     }
 
@@ -785,27 +769,23 @@ impl ModelManager {
         } else {
             std::fs::metadata(path)?.len()
         };
-        let planned_scheduler_bytes = scheduler_weight_bytes(&format, file_size, self.batch_slots);
-        let mut pending_reloads = self.evict_for(
-            planned_load_weight_bytes(file_size, planned_scheduler_bytes),
-            priority,
-        )?;
+        let mut pending_reloads = self.evict_for(file_size, priority)?;
 
         let layers = gpu_layers.unwrap_or(self.default_gpu_layers);
 
-        // A model with layers on a discrete GPU needs room there too, the
-        // batch scheduler's copy of it included.
+        // A model with layers on a discrete GPU needs room there too, its
+        // batch slots' contexts included.
         #[cfg(feature = "vision")]
         let mmproj = mmproj_path.as_deref();
         #[cfg(not(feature = "vision"))]
         let mmproj: Option<&Path> = None;
-        let scheduler = planned_scheduler_bytes > 0;
+        let slots = if format == ModelFormat::Gguf { self.batch_slots } else { 0 };
         let gpu_ask = match &self.gpu {
             Some(_) if layers > 0 => backend.gpu_shape(path, mmproj).map(|shape| GpuAsk {
                 shape,
                 priority,
                 n_ctx: shape.context(self.default_n_ctx),
-                scheduler,
+                slots,
                 layers,
                 set: gpu_layers.is_some() || self.gpu_layers_set,
                 whole: format == ModelFormat::Mlx,
@@ -839,23 +819,25 @@ impl ModelManager {
         // Once weights are mmap'd / uploaded to Metal, available memory drops,
         // so the snapshot has to happen here, not inside the backend.
         let mem = crate::scheduler::budget::MemoryBudget::detect(None);
-        let mut load_budget = mem.load_budget_with_scheduler(planned_scheduler_bytes);
+        let mut load_budget = mem.load_budget();
+        // Image requests don't go through the scheduler: next to one they
+        // need a context of their own.
+        let images = u64::from(slots > 0 && mmproj.is_some());
         if let (Some(ask), Some(place)) = (&gpu_ask, &place) {
             // An auto-sized context fills what is left of the GPU, not of RAM,
-            // after the scheduler's copy of the weights and the projector.
-            let second_copy = if scheduler { ask.shape.weight_bytes(layers) } else { 0 };
+            // after the projector and each context's logits.
             let for_context = place
                 .room
-                .saturating_sub(second_copy)
                 .saturating_sub(ask.shape.projector)
-                .saturating_sub(ask.shape.logits_bytes());
+                .saturating_sub(ask.shape.logits_bytes() * (1 + images));
             load_budget = load_budget.min(for_context.max(1));
         }
         // The scheduler's context holds n_ctx tokens for each slot, so an
         // n_ctx sized from the budget shares the room left after the weights
         // between them.
-        let load_budget = if self.batch_slots > 1 && format == ModelFormat::Gguf {
-            file_size + load_budget.saturating_sub(file_size) / self.batch_slots as u64
+        let shares = slots.max(1) as u64 + images;
+        let load_budget = if shares > 1 {
+            file_size + load_budget.saturating_sub(file_size) / shares
         } else {
             load_budget
         };
@@ -879,10 +861,9 @@ impl ModelManager {
         // The batch scheduler makes its context as it starts, n_ctx tokens
         // for each slot. Make room for all of it now, or refuse the load with
         // the budget's numbers, rather than fail at the first decode.
-        if self.batch_slots > 0 && model.supports_batching() {
-            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * self.batch_slots as u64;
-            let needed = planned_load_weight_bytes(model.size_bytes(), planned_scheduler_bytes) + context;
-            for spec in self.evict_for(needed, priority)? {
+        if slots > 0 && model.supports_batching() {
+            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * slots as u64;
+            for spec in self.evict_for(model.size_bytes() + context, priority)? {
                 self.arm_reload_watcher(spec);
             }
         }
@@ -924,16 +905,19 @@ impl ModelManager {
             tracing::info!(name, "chat template force-opens a think block; reasoning splits into reasoning_content");
         }
 
-        // Scheduler needs its own GGUF model copy.
-        let batch_tx = if self.batch_slots > 0 && model.supports_batching() {
+        // The scheduler runs its context on this model's weights: loading the
+        // file again for it held them twice.
+        let mut scheduler_thread = None;
+        let batch_tx = if slots > 0
+            && model.supports_batching()
+            && let Some(llama) = model.as_any().downcast_ref::<LlamaCppModel>()
+        {
             let (tx, rx) = std::sync::mpsc::channel::<BatchRequest>();
-            let max_seq = self.batch_slots;
+            let max_seq = slots;
             let model_name = name.to_string();
 
             let sched_backend = crate::backend::llamacpp::shared_backend();
-            let sched_params = LlamaModelParams::default().with_n_gpu_layers(layers);
-            let sched_model = LlamaModel::load_from_file(sched_backend, path, &sched_params)
-                .map_err(|e| explain(anyhow::anyhow!("failed to load scheduler model: {e}")))?;
+            let sched_model = llama.shared_model();
 
             let thread = std::thread::Builder::new()
                 .name(format!("batch-{model_name}"))
@@ -947,6 +931,7 @@ impl ModelManager {
             let mut threads = self.batch_threads.lock().unwrap();
             // A scheduler whose model was unloaded has ended on its own.
             threads.retain(|t| !t.is_finished());
+            scheduler_thread = Some(thread.thread().id());
             threads.push(thread);
 
             tracing::info!(name, slots = max_seq, "batch scheduler started");
@@ -955,17 +940,13 @@ impl ModelManager {
             None
         };
 
-        let scheduler_slots = if batch_tx.is_some() { self.batch_slots } else { 0 };
-        let scheduler_size_bytes = scheduler_weight_bytes(&format, size_bytes, scheduler_slots);
+        let scheduler_slots = if batch_tx.is_some() { slots } else { 0 };
         let gpu_bytes = gpu_ask.as_ref().map_or(0, |ask| {
             // An MLX model's KV cache grows with what it holds, and an
             // automatic context leaves it its trained length: it counts at
             // the context it was counted with.
             let n_ctx = if format == ModelFormat::Mlx { n_ctx.min(ask.n_ctx) } else { n_ctx };
-            match batch_tx {
-                Some(_) => ask.shape.bytes_with_scheduler(n_ctx, layers),
-                None => ask.shape.bytes(n_ctx, layers),
-            }
+            ask.shape.bytes_with_slots(n_ctx, scheduler_slots, layers)
         });
         if gpu_bytes > 0 {
             tracing::info!(name, n_ctx, gpu_layers = layers, gpu_mib = gpu_bytes >> 20, "model counted against the GPU's memory");
@@ -976,10 +957,10 @@ impl ModelManager {
             n_ctx,
             n_ctx_train,
             size_bytes,
-            scheduler_size_bytes,
             gpu_bytes,
             gpu_over,
             scheduler_slots,
+            scheduler_thread,
             last_used: RwLock::new(Instant::now()),
             in_flight: Arc::default(),
             gpu_layers: layers,
@@ -1059,6 +1040,7 @@ impl ModelManager {
         if let Some(cache) = &self.ram_cache {
             cache.warm(name, &removed.file_path);
         }
+        self.free(name, removed);
         tracing::info!(name, "model unloaded");
         Ok(())
     }
@@ -1643,11 +1625,12 @@ fn fit_on_gpu(
     if needed <= room {
         return Ok((layers, None));
     }
-    let needs = format!(
-        "{name} needs about {} of GPU memory with a {}-token context, more than {has}",
-        gigabytes(needed),
-        ask.n_ctx,
-    );
+    let context = if ask.slots > 1 {
+        format!("{} batch slots of {} tokens", ask.slots, ask.n_ctx)
+    } else {
+        format!("a {}-token context", ask.n_ctx)
+    };
+    let needs = format!("{name} needs about {} of GPU memory with {context}, more than {has}", gigabytes(needed));
     let over = || {
         let advice = "Put fewer of its layers on the GPU (--gpu-layers) or give it a smaller context (--ctx-size).";
         Some(format!("{needs}. {advice}"))
@@ -1663,7 +1646,7 @@ fn fit_on_gpu(
     if ask.whole {
         anyhow::bail!("{needs}. An MLX model runs all of its layers on the GPU, so it can't load there.");
     }
-    let fit = ask.shape.layers_that_fit(room, ask.n_ctx, layers, ask.scheduler);
+    let fit = ask.shape.layers_that_fit(room, ask.n_ctx, layers, ask.slots);
     tracing::warn!(
         "{needs}: {fit} of its {} layers go on the GPU, and the rest run on the CPU, slower. A smaller context (--ctx-size) keeps more of them on the GPU.",
         ask.shape.n_layer,
@@ -2002,11 +1985,63 @@ mod tests {
         std::fs::write(&path, [0u8; 100]).unwrap();
         let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 5_000);
         mgr.set_batch_slots(4);
-        // The weights fit twice (the scheduler loads its own copy), but not
-        // with 4 slots of 2,048 tokens at a byte each: 8,392 bytes.
+        // The weights fit, but not with 4 slots of 2,048 tokens at a byte
+        // each: 8,292 bytes.
         let err = mgr.load_model("m", &path, None).unwrap_err().to_string();
         assert!(err.contains("budget is"), "{err}");
         assert!(!mgr.is_loaded("m"));
+    }
+
+    #[test]
+    fn batch_slots_add_no_second_copy_of_the_weights_to_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        // 100 bytes of weights and 2 slots of 2,048: 4,196 bytes.
+        let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 4_200);
+        mgr.set_batch_slots(2);
+        mgr.load_model("m", &path, None).unwrap();
+        assert!(mgr.is_loaded("m"));
+    }
+
+    #[test]
+    fn an_unload_waits_for_the_models_own_scheduler() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        let mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 0);
+        mgr.load_model("m", &path, None).unwrap();
+        // Ends 100 ms after its request channel closes, as a scheduler with
+        // a reply to finish does.
+        let scheduler = |rx: std::sync::mpsc::Receiver<BatchRequest>, ended: Arc<AtomicUsize>| {
+            std::thread::Builder::new()
+                .name("batch-m".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {}
+                    std::thread::sleep(Duration::from_millis(100));
+                    ended.store(1, Ordering::SeqCst);
+                })
+                .unwrap()
+        };
+        // Another load of "m" started one under the same name, still running.
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (other, own) = (scheduler(other_rx, Arc::default()), scheduler(rx, ended.clone()));
+        {
+            let mut models = mgr.models.write().unwrap();
+            let m = models.get_mut("m").unwrap();
+            m.batch_tx = Some(tx);
+            m.scheduler_thread = Some(own.thread().id());
+        }
+        mgr.batch_threads.lock().unwrap().extend([other, own]);
+
+        let started = Instant::now();
+        mgr.unload_model("m").unwrap();
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "the unload returned before its scheduler ended");
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for the other scheduler");
+        // The manager joins what is left as it drops.
+        drop(other_tx);
     }
 
     /// Counts the warm-ups it's asked for.
@@ -2457,26 +2492,6 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_weight_bytes_gguf_with_batch() {
-        assert_eq!(scheduler_weight_bytes(&ModelFormat::Gguf, 1000, 4), 1000);
-    }
-
-    #[test]
-    fn scheduler_weight_bytes_mlx_is_zero() {
-        assert_eq!(scheduler_weight_bytes(&ModelFormat::Mlx, 1000, 4), 0);
-    }
-
-    #[test]
-    fn scheduler_weight_bytes_no_batch_is_zero() {
-        assert_eq!(scheduler_weight_bytes(&ModelFormat::Gguf, 1000, 0), 0);
-    }
-
-    #[test]
-    fn planned_load_includes_scheduler() {
-        assert_eq!(planned_load_weight_bytes(500, 500), 1000);
-    }
-
-    #[test]
     fn effective_budget_returns_stored_value() {
         let mgr = test_manager(8_000_000_000);
         assert_eq!(mgr.effective_budget(), 8_000_000_000);
@@ -2519,6 +2534,36 @@ mod batch_slot_tests {
         }
         // Dropping the manager joins the scheduler thread, freeing its context.
         drop(Arc::into_inner(mgr).expect("no other handle to the manager"));
+    }
+
+    /// Run it with `--test-threads=1`: other tests' models would count too.
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    #[cfg(target_os = "macos")]
+    fn a_model_with_batch_slots_takes_what_it_counts_as_on_metal() {
+        let path = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        assert!(path.exists(), "model not found: {}", path.display());
+        let used = || {
+            let metal = crate::backend::llamacpp::metal_gpu_memory().expect("the Metal device");
+            metal.total - metal.free
+        };
+        let before = used();
+        let mut mgr = ModelManager::new(8192, None, 0).unwrap();
+        mgr.set_batch_slots(4);
+        mgr.load_model("m", &path, None).unwrap();
+        // The scheduler makes its context on its own thread: a reply means
+        // it's there.
+        let params = GenerateParams { max_tokens: 1, temperature: 0.0, ..Default::default() };
+        mgr.generate("m", "Hello", &params, None, |_| true).unwrap();
+        let took = (used() - before) >> 20;
+        let counted = mgr.models.read().unwrap()["m"].gpu_bytes >> 20;
+        assert!(took <= counted, "it took {took} MiB and counts as {counted}");
+        assert!(took >= counted * 3 / 4, "it took only {took} MiB and counts as {counted}");
+        // Unloading it gives the GPU all of it back before it returns.
+        mgr.unload_model("m").unwrap();
+        let left = used().saturating_sub(before) >> 20;
+        assert!(left <= 16, "{left} MiB still on the GPU after the unload");
     }
 }
 
@@ -3219,6 +3264,31 @@ mod gpu_budget_tests {
         assert_eq!(s.layers("big"), 9);
         assert_eq!(s.mgr.models.read().unwrap()["big"].gpu_bytes, 1186 * MIB);
         assert_eq!(s.gpu.used.load(Ordering::SeqCst), 1170 * MIB);
+    }
+
+    #[test]
+    fn batch_slots_take_room_on_the_gpu_for_their_contexts_alone() {
+        let mut s = Setup::new();
+        s.mgr.set_batch_slots(8);
+        s.load("big").unwrap();
+        // 8 slots of 2,048 tokens take 128 MB of compute buffers: 8 layers
+        // fit next to them, one fewer than without slots. A second copy of
+        // the weights would leave room for 4.
+        assert_eq!(s.layers("big"), 8);
+        // MLX has no batch scheduler, so its models count one context.
+        s.mgr.gpu.as_mut().unwrap().spill = Some(METAL_SPILL);
+        s.load_mlx("small-mlx").unwrap();
+        assert_eq!(s.mgr.models.read().unwrap()["small-mlx"].gpu_bytes, 416 * MIB);
+    }
+
+    #[test]
+    fn a_model_past_the_gpu_says_how_many_slots_it_has() {
+        let mut s = Setup::with_limits(u64::MAX, 1280 * MIB);
+        s.mgr.gpu.as_mut().unwrap().spill = Some(CUDA_SPILL);
+        s.mgr.set_batch_slots(8);
+        s.load("big").unwrap();
+        let err = s.mgr.generate("big", "hi", &GenerateParams::default(), None, |_| true).err().expect("a failure").to_string();
+        assert!(err.contains("big needs about 1.4 GB of GPU memory with 8 batch slots of 2048 tokens"), "{err}");
     }
 
     #[test]
