@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -237,6 +237,13 @@ struct GpuPlace {
     over: Option<String>,
 }
 
+/// How long after the start a load that doesn't fit the default budget waits
+/// for more memory to come free. macOS gives back what a big model held only
+/// a moment after the program that ran it has ended: on an M5 Max, a server
+/// started right after one that held 20 GB measured 13.8 GB free instead of
+/// 29.9, and refused the model the other had run.
+const SETTLE: Duration = Duration::from_secs(5);
+
 /// Multi-model manager with LRU memory budgeting.
 ///
 /// Load by name, run inference, evict when tight.
@@ -248,7 +255,13 @@ pub struct ModelManager {
     /// `--gpu-layers` was given: its layers are kept even when they don't
     /// fit the GPU.
     gpu_layers_set: bool,
-    memory_budget: u64,
+    memory_budget: AtomicU64,
+    /// Measures the memory free for models now, when the budget is what was
+    /// free at the start and not a size the user set: see
+    /// [`Self::set_remeasure_budget`].
+    free_memory: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// When the manager was made.
+    started: Instant,
     kv_cache: Option<Arc<KvCache>>,
     kv_ram_cache: Option<KvRamCache>,
     ram_cache: Option<RamCache>,
@@ -350,7 +363,9 @@ impl ModelManager {
             default_n_ctx: n_ctx,
             default_gpu_layers,
             gpu_layers_set: gpu_layers.is_some(),
-            memory_budget,
+            memory_budget: AtomicU64::new(memory_budget),
+            free_memory: None,
+            started: Instant::now(),
             kv_cache: None,
             kv_ram_cache: None,
             ram_cache: None,
@@ -376,7 +391,9 @@ impl ModelManager {
             default_n_ctx: 2048,
             default_gpu_layers: 0,
             gpu_layers_set: false,
-            memory_budget,
+            memory_budget: AtomicU64::new(memory_budget),
+            free_memory: None,
+            started: Instant::now(),
             kv_cache: None,
             kv_ram_cache: None,
             ram_cache: None,
@@ -407,6 +424,17 @@ impl ModelManager {
         let arc = Arc::new(self);
         let _ = arc.weak_self.set(Arc::downgrade(&arc));
         arc
+    }
+
+    /// Measure the free memory again before refusing a load that doesn't fit
+    /// the budget, and raise the budget when the load fits that. For a budget
+    /// that is what was free at the start, not one the user set.
+    pub fn set_remeasure_budget(&mut self, enabled: bool) {
+        self.free_memory = if enabled {
+            Some(Box::new(|| crate::scheduler::budget::MemoryBudget::detect(None).available_ram))
+        } else {
+            None
+        };
     }
 
     /// Set the number of concurrent sequence slots for batch scheduling.
@@ -450,14 +478,48 @@ impl ModelManager {
     }
 
     fn effective_budget(&self) -> u64 {
-        self.memory_budget
+        self.memory_budget.load(Ordering::SeqCst)
     }
 
     /// Give the context room what the budget has left after the loaded
     /// models. Call it with the models' lock released.
     fn refresh_context_room(&self) {
         if let Some(room) = &self.context_room {
-            room.set_spare(self.memory_budget.saturating_sub(self.total_loaded_bytes()));
+            room.set_spare(self.effective_budget().saturating_sub(self.total_loaded_bytes()));
+        }
+    }
+
+    /// Raise the budget to what is free by now, for a load that doesn't fit
+    /// it and fits that. Right after the start it keeps measuring for a while:
+    /// see [`SETTLE`]. Returns the new budget, or `None` when the load still
+    /// doesn't fit or the user set the budget.
+    fn raise_budget(&self, needed: u64, priority: EvictionPriority) -> Option<u64> {
+        let free_memory = self.free_memory.as_ref()?;
+        let mut waiting = false;
+        loop {
+            // What models hold already, this one's weights included, isn't
+            // added back. Some of it can still count as free: macOS takes a
+            // model's weights out only once the GPU has used them. So this can
+            // come out too low, and never too high.
+            let free = free_memory();
+            if no_room_beside_kept(&self.models.read().unwrap(), needed, priority, free).is_none() {
+                let before = self.memory_budget.fetch_max(free, Ordering::SeqCst);
+                let budget = before.max(free);
+                self.refresh_context_room();
+                tracing::info!(from_mib = before >> 20, to_mib = budget >> 20, "more memory is free than at the start: budget raised");
+                return Some(budget);
+            }
+            if self.started.elapsed() >= SETTLE {
+                return None;
+            }
+            if !std::mem::replace(&mut waiting, true) {
+                tracing::info!(
+                    needed_mib = needed >> 20,
+                    free_mib = free >> 20,
+                    "the model doesn't fit what is free: waiting a moment for more",
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -467,12 +529,13 @@ impl ModelManager {
     /// model with `idle_reload` set; caller arms watchers.
     fn evict_for(&self, needed: u64, priority: EvictionPriority) -> anyhow::Result<Vec<PendingReload>> {
         let mut pending = Vec::new();
-        let budget = self.effective_budget();
+        let mut budget = self.effective_budget();
         if budget == 0 {
             return Ok(pending);
         }
-        if let Some(e) = no_room_beside_kept(&self.models.read().unwrap(), needed, priority, budget) {
-            return Err(e);
+        let refusal = no_room_beside_kept(&self.models.read().unwrap(), needed, priority, budget);
+        if let Some(e) = refusal {
+            budget = self.raise_budget(needed, priority).ok_or(e)?;
         }
 
         loop {
@@ -1698,7 +1761,8 @@ async fn reload_watcher(weak: Weak<ModelManager>, spec: PendingReload) {
         if mgr.active_requests.load(Ordering::SeqCst) > 0 {
             continue;
         }
-        if mgr.memory_budget != 0 {
+        let budget = mgr.effective_budget();
+        if budget != 0 {
             let needed = match std::fs::metadata(&spec.path) {
                 Ok(m) => m.len(),
                 Err(e) => {
@@ -1707,8 +1771,8 @@ async fn reload_watcher(weak: Weak<ModelManager>, spec: PendingReload) {
                 }
             };
             let used = mgr.total_loaded_bytes();
-            let margin = mgr.memory_budget / 10;
-            if used.saturating_add(needed).saturating_add(margin) > mgr.memory_budget {
+            let margin = budget / 10;
+            if used.saturating_add(needed).saturating_add(margin) > budget {
                 tracing::debug!(model = %spec.name, "idle-reload skipped: insufficient headroom");
                 return;
             }
@@ -2029,6 +2093,83 @@ mod tests {
         // Without slots its image requests share its one context.
         mgr.set_batch_slots(0);
         mgr.load_model_with_options("images", &path, opts).unwrap();
+    }
+
+    /// A manager whose budget was the 1,000 bytes free at its start, reads
+    /// `free` when it measures again, and started `ago`.
+    fn manager_with_default_budget(free: &Arc<AtomicU64>, ago: Duration) -> ModelManager {
+        let free = free.clone();
+        let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 1_000);
+        mgr.free_memory = Some(Box::new(move || free.load(Ordering::SeqCst)));
+        mgr.started = Instant::now().checked_sub(ago).unwrap();
+        mgr
+    }
+
+    fn model_file(dir: &tempfile::TempDir, bytes: usize) -> PathBuf {
+        let path = dir.path().join(format!("{bytes}.gguf"));
+        std::fs::write(&path, vec![0u8; bytes]).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_load_past_the_default_budget_fits_what_is_free_by_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(50_000));
+        let mgr = manager_with_default_budget(&free, SETTLE);
+        mgr.load_model("m", &model_file(&dir, 20_000), None).unwrap();
+        // It keeps the larger budget, as does the room for more contexts.
+        assert_eq!(mgr.effective_budget(), 50_000);
+        let spare = 50_000 - mgr.total_loaded_bytes();
+        let room = mgr.context_room.as_ref().unwrap();
+        assert!(room.lock().take(spare) && !room.lock().take(1));
+    }
+
+    #[test]
+    fn batch_slots_past_the_default_budget_fit_what_is_free_by_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(50_000));
+        let mut mgr = manager_with_default_budget(&free, SETTLE);
+        mgr.set_batch_slots(2);
+        // The file fits the 1,000 bytes, and its slots don't.
+        mgr.load_model("m", &model_file(&dir, 100), None).unwrap();
+        assert_eq!(mgr.effective_budget(), 50_000);
+    }
+
+    #[test]
+    fn a_load_that_still_does_not_fit_is_refused_and_leaves_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(10_000));
+        let mgr = manager_with_default_budget(&free, SETTLE);
+        let started = Instant::now();
+        let err = mgr.load_model("m", &model_file(&dir, 20_000), None).unwrap_err().to_string();
+        assert!(err.contains("budget is"), "{err}");
+        assert_eq!(mgr.effective_budget(), 1_000);
+        // Long after the start there is nothing to wait for.
+        assert!(started.elapsed() < Duration::from_millis(500), "it took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_load_just_after_the_start_waits_for_memory_to_come_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(1_000));
+        let mgr = manager_with_default_budget(&free, Duration::ZERO);
+        let path = model_file(&dir, 20_000);
+        // The server that ran before gives its memory back a moment later.
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            free.store(50_000, Ordering::SeqCst);
+        });
+        mgr.load_model("m", &path, None).unwrap();
+        other.join().unwrap();
+        assert_eq!(mgr.effective_budget(), 50_000);
+    }
+
+    #[test]
+    fn a_budget_that_was_set_stays_as_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ModelManager::with_backends(vec![Box::new(FakeBackend)], 1_000);
+        assert!(mgr.load_model("m", &model_file(&dir, 20_000), None).is_err());
+        assert_eq!(mgr.effective_budget(), 1_000);
     }
 
     #[test]

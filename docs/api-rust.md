@@ -24,6 +24,11 @@ use spindll::model_store::ModelStore;
 // 8_000_000_000) for a hard cap, or u64::MAX for "no eviction".
 let mut manager = ModelManager::new(4096, None, 0)?;
 
+// If you pass what was free when your program started, have it measured again
+// before a load that doesn't fit is refused. `spindll serve` turns this on
+// when it's started without --budget.
+// manager.set_remeasure_budget(true);
+
 // Enable KV cache (2GB). Use enable_kv_cache_with_dir() for a custom path.
 manager.enable_kv_cache(2_000_000_000);
 

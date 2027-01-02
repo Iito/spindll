@@ -145,8 +145,9 @@ Model names follow Ollama conventions (`llama3.1:8b`, `qwen2:0.5b`) or HuggingFa
 --budget <SIZE>            Memory budget, e.g. "8G". Default: what a model can
                            take before the system starts swapping (on macOS,
                            counted from the compressor's swap line; the kernel's
-                           available memory elsewhere). Pass "0" to use total
-                           RAM (trust unified-memory paging).
+                           available memory elsewhere), measured at start, and
+                           again before a model that doesn't fit is refused.
+                           Pass "0" to use total RAM (trust unified-memory paging).
 --kv-cache <SIZE>          Disk KV cache size for prompt prefixes, on by default [default: 3G]
 --no-kv-cache              Turn off the KV cache (disk and in-memory tiers)
 --kv-ram-cache <SIZE>      In-memory KV cache [default: 512M]
