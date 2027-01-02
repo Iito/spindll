@@ -69,44 +69,35 @@ impl GpuShape {
     /// parameters give those a full-size cache (`swa_full`), and spindll keeps
     /// them.
     pub fn bytes(&self, n_ctx: u32, gpu_layers: u32) -> u64 {
+        self.bytes_with_slots(n_ctx, 0, gpu_layers)
+    }
+
+    /// [`Self::bytes`] with `slots` batch slots (0 without a batch
+    /// scheduler). The scheduler shares the model's weights and runs text
+    /// requests in one context, which holds `n_ctx` tokens for each slot.
+    /// Image requests don't go through it, so a vision model needs another
+    /// `n_ctx`-token context for those.
+    pub fn bytes_with_slots(&self, n_ctx: u32, slots: usize, gpu_layers: u32) -> u64 {
         if gpu_layers == 0 {
             return 0;
         }
-        let layers = self
-            .weights
-            .saturating_add(self.kv_bytes_per_token.saturating_mul(n_ctx.into()));
-        self.share(layers, gpu_layers)
+        let context = |tokens: u64| {
+            self.share(self.kv_bytes_per_token.saturating_mul(tokens), gpu_layers)
+                .saturating_add(self.compute_bytes(tokens))
+        };
+        let text = context(u64::from(n_ctx).saturating_mul(slots.max(1) as u64));
+        let images = if slots > 0 && self.projector > 0 { context(n_ctx.into()) } else { 0 };
+        self.share(self.weights, gpu_layers)
             .saturating_add(self.projector)
-            .saturating_add(self.compute_bytes(n_ctx))
-    }
-
-    /// [`Self::bytes`] with a batch scheduler next to the model. The
-    /// scheduler loads its own copy of the weights and runs text requests in
-    /// its own context, so the first copy needs a context only for image
-    /// requests: a vision model holds two.
-    pub fn bytes_with_scheduler(&self, n_ctx: u32, gpu_layers: u32) -> u64 {
-        let one = self.bytes(n_ctx, gpu_layers);
-        if gpu_layers == 0 {
-            0
-        } else if self.projector > 0 {
-            one.saturating_mul(2).saturating_sub(self.projector)
-        } else {
-            one.saturating_add(self.weight_bytes(gpu_layers))
-        }
+            .saturating_add(text)
+            .saturating_add(images)
     }
 
     /// The most of `layers` layers that fit in `room` bytes with an
-    /// `n_ctx`-token context, a batch scheduler's copy of the weights
-    /// included when `scheduler`: `layers` itself when they all fit, 0 when
-    /// not even one does.
-    pub fn layers_that_fit(&self, room: u64, n_ctx: u32, layers: u32, scheduler: bool) -> u32 {
-        let bytes = |layers| {
-            if scheduler {
-                self.bytes_with_scheduler(n_ctx, layers)
-            } else {
-                self.bytes(n_ctx, layers)
-            }
-        };
+    /// `n_ctx`-token context, or one of that size for each of `slots` batch
+    /// slots: `layers` itself when they all fit, 0 when not even one does.
+    pub fn layers_that_fit(&self, room: u64, n_ctx: u32, layers: u32, slots: usize) -> u32 {
+        let bytes = |layers| self.bytes_with_slots(n_ctx, slots, layers);
         if bytes(layers) <= room {
             return layers;
         }
@@ -138,11 +129,6 @@ impl GpuShape {
         }
     }
 
-    /// The weights alone, the part of them on the GPU.
-    pub fn weight_bytes(&self, gpu_layers: u32) -> u64 {
-        self.share(self.weights, gpu_layers)
-    }
-
     /// The part of `bytes`, spread evenly over the layers, that `gpu_layers`
     /// of them hold.
     fn share(&self, bytes: u64, gpu_layers: u32) -> u64 {
@@ -151,10 +137,10 @@ impl GpuShape {
         (u128::from(bytes) * u128::from(on_gpu) / u128::from(n_layer)) as u64
     }
 
-    /// llama.cpp's compute buffer: logits for a full micro-batch, and
-    /// scratch that grows with the context.
-    fn compute_bytes(&self, n_ctx: u32) -> u64 {
-        self.logits_bytes() + u64::from(n_ctx) * SCRATCH_PER_TOKEN
+    /// llama.cpp's compute buffer for a context of `tokens`: logits for a
+    /// full micro-batch, and scratch that grows with the context.
+    fn compute_bytes(&self, tokens: u64) -> u64 {
+        self.logits_bytes().saturating_add(tokens.saturating_mul(SCRATCH_PER_TOKEN))
     }
 
     /// The part of the compute buffer that doesn't depend on the context.
@@ -243,18 +229,21 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_scheduler_adds_a_copy_of_the_weights_not_a_context() {
-        assert_eq!(
-            QWEN_05B.bytes_with_scheduler(8192, 999),
-            QWEN_05B.bytes(8192, 999) + QWEN_05B.weights
-        );
-        // Image requests run on the first copy, in a context of their own.
+    fn batch_slots_hold_a_context_each_on_one_copy_of_the_weights() {
+        // One context of 4 x 8,192 tokens: its KV cache and scratch grow with
+        // the slots, its logits don't.
+        let context = |tokens: u64| QWEN_05B.logits_bytes() + tokens * (12 + 8) * 1024;
+        assert_eq!(QWEN_05B.bytes_with_slots(8192, 4, 999), QWEN_05B.weights + context(4 * 8192));
+        // One slot takes what a model without a scheduler does.
+        assert_eq!(QWEN_05B.bytes_with_slots(8192, 1, 999), QWEN_05B.bytes(8192, 999));
+        // Image requests don't go through the scheduler: they need a context
+        // of their own.
         let vision = GpuShape { projector: 100 * MIB, ..QWEN_05B };
         assert_eq!(
-            vision.bytes_with_scheduler(8192, 999),
-            2 * vision.bytes(8192, 999) - 100 * MIB
+            vision.bytes_with_slots(8192, 4, 999),
+            QWEN_05B.weights + 100 * MIB + context(4 * 8192) + context(8192)
         );
-        assert_eq!(QWEN_05B.bytes_with_scheduler(8192, 0), 0);
+        assert_eq!(QWEN_05B.bytes_with_slots(8192, 4, 0), 0);
     }
 
     #[test]
@@ -276,17 +265,18 @@ mod tests {
         // 32 MiB of KV cache each, and 314 MiB of compute buffers.
         let llama = GpuShape { projector: 0, weights: 4_920_738_944, n_layer: 32, kv_bytes_per_token: 131_072, n_vocab: 128_256, n_ctx_train: 131_072 };
         let all = llama.bytes(8192, 999);
-        assert_eq!(llama.layers_that_fit(all, 8192, 999, false), 999);
-        assert_eq!(llama.layers_that_fit(u64::MAX, 8192, 999, false), 999);
-        let fit = llama.layers_that_fit(4096 * MIB, 8192, 999, false);
+        assert_eq!(llama.layers_that_fit(all, 8192, 999, 0), 999);
+        assert_eq!(llama.layers_that_fit(u64::MAX, 8192, 999, 0), 999);
+        let fit = llama.layers_that_fit(4096 * MIB, 8192, 999, 0);
         assert_eq!(fit, 21);
         assert!(llama.bytes(8192, fit) <= 4096 * MIB);
         assert!(llama.bytes(8192, fit + 1) > 4096 * MIB);
-        // Two copies of the weights with a batch scheduler: fewer layers.
-        assert_eq!(llama.layers_that_fit(4096 * MIB, 8192, 999, true), 11);
+        // Four batch slots: 128 MiB of KV cache a layer, and 506 MiB of
+        // compute buffers.
+        assert_eq!(llama.layers_that_fit(4096 * MIB, 8192, 999, 4), 13);
         // Not even one layer next to the compute buffers.
-        assert_eq!(llama.layers_that_fit(300 * MIB, 8192, 999, false), 0);
-        assert_eq!(llama.layers_that_fit(0, 8192, 999, false), 0);
+        assert_eq!(llama.layers_that_fit(300 * MIB, 8192, 999, 0), 0);
+        assert_eq!(llama.layers_that_fit(0, 8192, 999, 0), 0);
     }
 
     #[test]
