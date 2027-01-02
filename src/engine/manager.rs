@@ -2536,6 +2536,43 @@ mod batch_slot_tests {
         drop(Arc::into_inner(mgr).expect("no other handle to the manager"));
     }
 
+    /// It compares speeds: run it with `--test-threads=1` on an idle machine.
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn requests_on_batch_slots_are_computed_together() {
+        let path = PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        assert!(path.exists(), "model not found: {}", path.display());
+        let mut mgr = ModelManager::new(1024, None, 0).unwrap();
+        mgr.set_batch_slots(4);
+        mgr.load_model("m", &path, None).unwrap();
+        // Tokens per second of `n` requests at once, each of 4 tries.
+        let speed = |n: usize| {
+            let params = GenerateParams { max_tokens: 96, temperature: 0.0, ..Default::default() };
+            let once = || {
+                let started = Instant::now();
+                let tokens: u32 = std::thread::scope(|s| {
+                    let asked: Vec<_> = (0..n)
+                        .map(|i| {
+                            let prompt = format!("{i}. Explain in detail how a refrigerator works.");
+                            let (mgr, params) = (&mgr, &params);
+                            s.spawn(move || mgr.generate("m", &prompt, params, None, |_| true).unwrap().completion_tokens)
+                        })
+                        .collect();
+                    asked.into_iter().map(|t| t.join().unwrap()).sum()
+                });
+                f64::from(tokens) / started.elapsed().as_secs_f64()
+            };
+            (0..4).map(|_| once()).collect::<Vec<f64>>()
+        };
+        let alone = speed(1).into_iter().fold(0.0, f64::max);
+        let together = speed(4);
+        // The slowest try counts: requests that share a pass only when their
+        // slots happen to be in order are fast now and then.
+        let slowest = together.iter().copied().fold(f64::MAX, f64::min);
+        assert!(slowest > 1.5 * alone, "4 requests at once get {together:.0?} tokens/s, and one alone {alone:.0}");
+    }
+
     /// Run it with `--test-threads=1`: other tests' models would count too.
     #[test]
     #[ignore] // requires a downloaded model: cargo test -- --ignored

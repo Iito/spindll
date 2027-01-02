@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Iito <https://github.com/Iito> and sarmientoF <https://github.com/sarmientoF>
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -85,8 +85,15 @@ impl BatchScheduler {
         let slot_ctx = ctx.n_ctx() / max_sequences.max(1) as u32;
         let vocab = model.vocab();
 
-        let mut slots: HashMap<i32, Slot> = HashMap::new();
-        let mut free_ids: Vec<i32> = (0..max_sequences as i32).rev().collect();
+        // Both in order of sequence id, and the lowest free id goes first.
+        // llama.cpp computes the sequences of a batch in one pass only while
+        // each id is one more than the last, and starts another pass wherever
+        // it isn't.
+        let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
+        let mut free_ids: BTreeSet<i32> = (0..max_sequences as i32).collect();
+        // One batch for the whole run: llama.cpp allocates each of its tokens
+        // on its own, and a batch has n_ctx of them.
+        let mut batch = LlamaBatch::new(n_ctx as usize, 1);
 
         loop {
             // Block when idle, waiting for the first request.
@@ -110,7 +117,7 @@ impl BatchScheduler {
             }
 
             // -- build batch --------------------------------------------------
-            let mut batch = LlamaBatch::new(n_ctx as usize, 1);
+            batch.clear();
             // (batch_index, seq_id) for every token added with logits = true
             let mut logit_map: Vec<(i32, i32)> = Vec::new();
             let mut batch_idx: i32 = 0;
@@ -224,13 +231,13 @@ fn batch_context_tokens(slot_ctx: u32, slots: usize) -> anyhow::Result<u32> {
 
 /// Tokenize and accept a request into a free slot.
 fn try_accept(
-    slots: &mut HashMap<i32, Slot>,
-    free_ids: &mut Vec<i32>,
+    slots: &mut BTreeMap<i32, Slot>,
+    free_ids: &mut BTreeSet<i32>,
     model: &LlamaModel,
     slot_ctx: u32,
     req: BatchRequest,
 ) {
-    let seq_id = match free_ids.pop() {
+    let seq_id = match free_ids.pop_first() {
         Some(id) => id,
         None => {
             // No free slots — reject immediately.
@@ -247,7 +254,7 @@ fn try_accept(
         let _ = req.response_tx.blocking_send(BatchEvent::Error(
             "prompt produced no tokens".into(),
         ));
-        free_ids.push(seq_id);
+        free_ids.insert(seq_id);
         return;
     }
 
@@ -288,8 +295,8 @@ fn try_accept(
 
 /// Remove a slot, free its sequence ID, and clear its KV cache entries.
 fn finish_slot(
-    slots: &mut HashMap<i32, Slot>,
-    free_ids: &mut Vec<i32>,
+    slots: &mut BTreeMap<i32, Slot>,
+    free_ids: &mut BTreeSet<i32>,
     ctx: &mut LlamaContext,
     seq_id: i32,
     error: Option<String>,
@@ -299,7 +306,7 @@ fn finish_slot(
             let _ = slot.response_tx.blocking_send(BatchEvent::Error(msg));
         }
         let _ = ctx.clear_kv_cache_seq(Some(seq_id as u32), None, None);
-        free_ids.push(seq_id);
+        free_ids.insert(seq_id);
         tracing::debug!(seq_id, "sequence slot released");
     }
 }
