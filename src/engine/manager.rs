@@ -101,6 +101,9 @@ pub struct LoadedModel {
     /// The batch scheduler's slots (0 if no scheduler). Its context holds
     /// `n_ctx` tokens for each.
     pub scheduler_slots: usize,
+    /// The contexts of `n_ctx` tokens it counts as: one, or one for each slot
+    /// and, when it takes images, one more for those requests.
+    contexts: u64,
     /// The batch scheduler's thread, whose handle is in `batch_threads`.
     scheduler_thread: Option<std::thread::ThreadId>,
     /// When it last started or finished a request, for LRU eviction.
@@ -275,7 +278,7 @@ pub struct ModelManager {
 }
 
 fn loaded_model_memory_bytes(m: &LoadedModel) -> u64 {
-    m.size_bytes + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.scheduler_slots.max(1) as u64
+    m.size_bytes + m.model.kv_bytes_per_token() * m.n_ctx as u64 * m.contexts
 }
 
 /// Bumps `active_requests` for the lifetime of an inference call.
@@ -834,10 +837,10 @@ impl ModelManager {
         }
         // The scheduler's context holds n_ctx tokens for each slot, so an
         // n_ctx sized from the budget shares the room left after the weights
-        // between them.
-        let shares = slots.max(1) as u64 + images;
-        let load_budget = if shares > 1 {
-            file_size + load_budget.saturating_sub(file_size) / shares
+        // between them, and the context of image requests.
+        let contexts = slots.max(1) as u64 + images;
+        let load_budget = if contexts > 1 {
+            file_size + load_budget.saturating_sub(file_size) / contexts
         } else {
             load_budget
         };
@@ -859,10 +862,11 @@ impl ModelManager {
         };
         let model = backend.load_model(path, load_params).map_err(explain)?;
         // The batch scheduler makes its context as it starts, n_ctx tokens
-        // for each slot. Make room for all of it now, or refuse the load with
-        // the budget's numbers, rather than fail at the first decode.
+        // for each slot. Make room for all of it now, and for the context of
+        // image requests, or refuse the load with the budget's numbers,
+        // rather than fail at the first decode.
         if slots > 0 && model.supports_batching() {
-            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * slots as u64;
+            let context = model.kv_bytes_per_token() * model.n_ctx() as u64 * contexts;
             for spec in self.evict_for(model.size_bytes() + context, priority)? {
                 self.arm_reload_watcher(spec);
             }
@@ -960,6 +964,7 @@ impl ModelManager {
             gpu_bytes,
             gpu_over,
             scheduler_slots,
+            contexts: if scheduler_slots > 0 { contexts } else { 1 },
             scheduler_thread,
             last_used: RwLock::new(Instant::now()),
             in_flight: Arc::default(),
@@ -2005,6 +2010,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "vision")]
+    fn a_load_makes_room_for_the_context_of_image_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mmproj) = (dir.path().join("m.gguf"), dir.path().join("mmproj.gguf"));
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        std::fs::write(&mmproj, [0u8; 10]).unwrap();
+        // 100 bytes of weights and 2 slots of 2,048 tokens fit, and the
+        // context images need doesn't.
+        let mut mgr = ModelManager::with_backends(vec![Box::new(BatchingBackend)], 5_000);
+        mgr.set_batch_slots(2);
+        mgr.load_model("text", &path, None).unwrap();
+        mgr.unload_model("text").unwrap();
+        let opts = LoadOptions { mmproj_path: Some(mmproj), ..Default::default() };
+        let err = mgr.load_model_with_options("images", &path, opts.clone()).unwrap_err().to_string();
+        assert!(err.contains("budget is"), "{err}");
+        // Without slots its image requests share its one context.
+        mgr.set_batch_slots(0);
+        mgr.load_model_with_options("images", &path, opts).unwrap();
+    }
+
+    #[test]
     fn an_unload_waits_for_the_models_own_scheduler() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.gguf");
@@ -2571,6 +2597,29 @@ mod batch_slot_tests {
         // slots happen to be in order are fast now and then.
         let slowest = together.iter().copied().fold(f64::MAX, f64::min);
         assert!(slowest > 1.5 * alone, "4 requests at once get {together:.0?} tokens/s, and one alone {alone:.0}");
+    }
+
+    /// `SPINDLL_IMAGE_GGUF` and `SPINDLL_IMAGE_MMPROJ` name the model and its
+    /// projector.
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    #[cfg(feature = "vision")]
+    fn a_loaded_image_model_counts_a_context_more_than_its_slots() {
+        let file = |var: &str| PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("set {var} to a GGUF")));
+        let (path, mmproj) = (file("SPINDLL_IMAGE_GGUF"), file("SPINDLL_IMAGE_MMPROJ"));
+        // What a model counts as next to its weights, in contexts.
+        let contexts = |slots: usize, mmproj_path: Option<PathBuf>| {
+            let mut mgr = ModelManager::new(2048, None, 0).unwrap();
+            mgr.set_batch_slots(slots);
+            mgr.load_model_with_options("m", &path, LoadOptions { mmproj_path, ..Default::default() }).unwrap();
+            let models = mgr.models.read().unwrap();
+            let m = &models["m"];
+            let context = m.model.kv_bytes_per_token() * u64::from(m.n_ctx);
+            (loaded_model_memory_bytes(m) - m.size_bytes) as f64 / context as f64
+        };
+        assert_eq!(contexts(4, Some(mmproj.clone())), 5.0);
+        assert_eq!(contexts(4, None), 4.0);
+        assert_eq!(contexts(0, Some(mmproj)), 1.0);
     }
 
     /// Run it with `--test-threads=1`: other tests' models would count too.
