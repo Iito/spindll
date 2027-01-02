@@ -122,9 +122,9 @@ pub struct GenerateResult {
     pub completion_tokens: u32,
     /// Whether the KV cache was hit for this prompt.
     pub cache_hit: bool,
-    /// Prompt tokens a GGUF model kept from an earlier request instead of
-    /// reading them again (see [`generate_streaming_live`]). 0 when nothing
-    /// was reused.
+    /// Prompt tokens kept from an earlier request instead of being read again:
+    /// by a GGUF model (see [`generate_streaming_live`]) or by the MLX prompt
+    /// cache. 0 when nothing was reused.
     pub cached_tokens: u32,
 }
 

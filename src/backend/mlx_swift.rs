@@ -61,7 +61,7 @@ unsafe extern "C" {
         callback:      unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int,
         callback_ctx:  *mut c_void,
         prompt_tokens: *mut u32,
-        reply_done:    Option<unsafe extern "C" fn(i32, u32, *mut c_void)>,
+        reply_done:    Option<unsafe extern "C" fn(i32, u32, u32, *mut c_void)>,
     ) -> i32;
 
     fn mlx_chat_generate_vision(
@@ -169,7 +169,16 @@ pub fn set_kv_scheme(scheme: Option<&str>) -> anyhow::Result<()> {
 /// reply's counts once it is complete.
 enum Chunk {
     Text(String),
-    Done { generated: i32, prompt_tokens: u32 },
+    Done(ReplyCounts),
+}
+
+/// A complete chat reply's counts, as `mlx_chat_generate` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplyCounts {
+    generated: i32,
+    prompt_tokens: u32,
+    /// Prompt tokens the prompt cache supplied, so the model didn't read them.
+    cached_tokens: u32,
 }
 
 struct TokenSender {
@@ -196,9 +205,14 @@ unsafe extern "C" fn token_callback(token: *const c_char, ctx: *mut c_void) -> c
     if sender.tx.send(Chunk::Text(s)).is_err() { 0 } else { 1 }
 }
 
-unsafe extern "C" fn reply_done_callback(generated: i32, prompt_tokens: u32, ctx: *mut c_void) {
+unsafe extern "C" fn reply_done_callback(
+    generated: i32,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    ctx: *mut c_void,
+) {
     let sender = unsafe { &*(ctx as *const TokenSender) };
-    let _ = sender.tx.send(Chunk::Done { generated, prompt_tokens });
+    let _ = sender.tx.send(Chunk::Done(ReplyCounts { generated, prompt_tokens, cached_tokens }));
 }
 
 /// Hands each text chunk to `on_token` until the bridge reports the reply
@@ -209,7 +223,7 @@ fn drain_chunks(
     rx: &mpsc::Receiver<Chunk>,
     stop: &AtomicBool,
     on_token: &mut dyn FnMut(&str) -> bool,
-) -> Option<(i32, u32)> {
+) -> Option<ReplyCounts> {
     for chunk in rx {
         match chunk {
             Chunk::Text(text) => {
@@ -221,7 +235,7 @@ fn drain_chunks(
                     stop.store(true, Ordering::Relaxed);
                 }
             }
-            Chunk::Done { generated, prompt_tokens } => return Some((generated, prompt_tokens)),
+            Chunk::Done(counts) => return Some(counts),
         }
     }
     None
@@ -437,18 +451,21 @@ impl MlxSwiftEngine {
         let done = drain_chunks(&rx, &stop, on_token);
         drop(rx);
 
-        let (raw_result, prompt_tokens) = match done {
+        let (raw_result, prompt_tokens, cached_tokens) = match done {
             // The reply is complete while the bridge goes on to save the chat
             // to its prompt cache: that is left to its thread, which the next
             // call into the bridge waits for.
             Some(counts) => {
                 *self.pending_save.lock().unwrap_or_else(|e| e.into_inner()) = Some(join);
-                counts
+                (counts.generated, counts.prompt_tokens, counts.cached_tokens)
             }
             // No done signal: the bridge failed before the reply was complete.
-            None => join
-                .join()
-                .map_err(|_| anyhow::anyhow!("MLX chat generation thread panicked"))?,
+            None => {
+                let (result, prompt_tokens) = join
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("MLX chat generation thread panicked"))?;
+                (result, prompt_tokens, 0)
+            }
         };
 
         if raw_result < 0 {
@@ -462,8 +479,8 @@ impl MlxSwiftEngine {
         Ok(GenerateResult {
             prompt_tokens,
             completion_tokens: raw_result as u32,
-            cache_hit: false,
-            cached_tokens: 0,
+            cache_hit: cached_tokens > 0,
+            cached_tokens,
         })
     }
 
@@ -981,14 +998,14 @@ mod tests {
         unsafe {
             assert_eq!(token_callback(one.as_ptr(), ctx), 1);
             assert_eq!(token_callback(two.as_ptr(), ctx), 1);
-            reply_done_callback(2, 17, ctx);
+            reply_done_callback(2, 17, 12, ctx);
         }
         let mut seen = Vec::new();
         let done = drain_chunks(&rx, &stop, &mut |t| {
             seen.push(t.to_owned());
             true
         });
-        assert_eq!(done, Some((2, 17)));
+        assert_eq!(done, Some(ReplyCounts { generated: 2, prompt_tokens: 17, cached_tokens: 12 }));
         assert_eq!(seen, ["one", " two"]);
 
         // `on_token` stops at the first chunk: the second is dropped, the
@@ -999,14 +1016,14 @@ mod tests {
         unsafe {
             token_callback(one.as_ptr(), stopped);
             token_callback(two.as_ptr(), stopped);
-            reply_done_callback(1, 9, stopped);
+            reply_done_callback(1, 9, 0, stopped);
         }
         let mut seen = Vec::new();
         let done = drain_chunks(&rx, &stop, &mut |t| {
             seen.push(t.to_owned());
             false
         });
-        assert_eq!(done, Some((1, 9)));
+        assert_eq!(done, Some(ReplyCounts { generated: 1, prompt_tokens: 9, cached_tokens: 0 }));
         assert_eq!(seen, ["one"]);
         assert_eq!(unsafe { token_callback(one.as_ptr(), stopped) }, 0, "the bridge wasn't told to stop");
 
@@ -1073,6 +1090,42 @@ mod tests {
         );
         // Dropping the engine waits for the last save before freeing the model.
         drop(engine);
+    }
+
+    /// A chat's second turn reports the prompt tokens the prompt cache
+    /// supplied, as GGUF does, so its usage can say they weren't read again.
+    #[test]
+    #[ignore] // requires a downloaded MLX model: SPINDLL_MLX_MODEL=<dir> cargo test -- --ignored
+    fn a_returning_chat_reports_the_tokens_its_cache_supplied() {
+        let engine = test_model();
+        let params = GenerateParams { max_tokens: 8, temperature: 0.0, ..Default::default() };
+        let mut messages = vec![("user".to_string(), "Name three colours.".to_string())];
+        let mut reply = String::new();
+        let first = engine
+            .generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |t| {
+                reply.push_str(t);
+                true
+            })
+            .expect("chat generates");
+        assert!(
+            !first.cache_hit && first.cached_tokens == 0,
+            "a new chat reported {} cached tokens",
+            first.cached_tokens,
+        );
+
+        messages.push(("assistant".to_string(), reply));
+        messages.push(("user".to_string(), "And one more?".to_string()));
+        let second = engine
+            .generate_chat(&messages, &[], &ToolChoice::None, &params, &mut |_| true)
+            .expect("the next turn generates");
+        assert!(second.cache_hit, "the second turn reported no cache hit");
+        assert!(
+            second.cached_tokens >= first.prompt_tokens && second.cached_tokens < second.prompt_tokens,
+            "the second turn reported {} of its {} prompt tokens cached, the first turn read {}",
+            second.cached_tokens,
+            second.prompt_tokens,
+            first.prompt_tokens,
+        );
     }
 
     #[test]
