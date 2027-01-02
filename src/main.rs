@@ -695,6 +695,7 @@ async fn run(cli: Cli, gpu_note: Option<String>) -> anyhow::Result<()> {
             );
             let mut manager =
                 spindll::engine::ModelManager::new(ctx_size, gpu_layers, mem.budget)?;
+            manager.set_remeasure_budget(budget.is_none());
 
             if !no_kv_cache {
                 let bytes = kv_cache_bytes(kv_cache.as_deref());
