@@ -1014,7 +1014,8 @@ private func compactFinishedCache(_ cache: [any KVCache], bits: Int) throws -> [
 /// round-trip. Returns the number of tokens generated on success, -1 on error.
 /// `promptTokens`, when not NULL, receives the rendered prompt's token count,
 /// whatever part of it the prompt cache supplied. `replyDone`, when not NULL,
-/// gets the same two counts as soon as the reply is complete, before the chat
+/// gets the generated and prompt counts, and how many of the prompt's tokens
+/// the prompt cache supplied, as soon as the reply is complete, before the chat
 /// is saved to the prompt cache: the caller can end its response there.
 @_cdecl("mlx_chat_generate")
 public func mlxChatGenerate(
@@ -1028,7 +1029,7 @@ public func mlxChatGenerate(
     _ callback:     @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32,
     _ callbackCtx:  UnsafeMutableRawPointer?,
     _ promptTokens: UnsafeMutablePointer<UInt32>?,
-    _ replyDone:    (@convention(c) (Int32, UInt32, UnsafeMutableRawPointer?) -> Void)?
+    _ replyDone:    (@convention(c) (Int32, UInt32, UInt32, UnsafeMutableRawPointer?) -> Void)?
 ) -> Int32 {
     guard let handle, let messagesJson else { return -1 }
     let state = Unmanaged<ModelState>.fromOpaque(handle).takeUnretainedValue()
@@ -1200,8 +1201,10 @@ public func mlxChatGenerate(
                 // writes hundreds of MB to disk: 0.5 to 1.5 s for Llama 3.1 8B
                 // at 5,000 tokens. The next request still finds the saved
                 // chat, because it can't start on this container until the
-                // save is done.
-                replyDone?(generated, UInt32(clamping: tokenIds.count), callbackCtx)
+                // save is done. The cached count is the prefix restored above,
+                // which the model didn't read again.
+                replyDone?(generated, UInt32(clamping: tokenIds.count),
+                           UInt32(clamping: restoredHit?.keep ?? 0), callbackCtx)
 
                 // Hand the live cache — now covering prompt + generated tokens —
                 // to the prompt cache for the next turn's prefix lookup. Skip
