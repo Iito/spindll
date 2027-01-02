@@ -532,6 +532,19 @@ impl LlamaCppModel {
         &self.model
     }
 
+    /// Whether one more token adds little to what a pass costs: reading the
+    /// weights is most of it, on a GPU that has all of the model. In a mixture
+    /// of experts each token reads experts of its own, and a CPU takes longer
+    /// to compute a token than to read the weights.
+    pub(crate) fn extra_tokens_are_cheap(&self) -> bool {
+        let arch = self.model.meta_val_str("general.architecture").unwrap_or_default();
+        let experts = self.model.meta_val_str(&format!("{arch}.expert_count"));
+        let experts: u32 = experts.ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        // A build for GPUs loads the model on the CPU when it finds none.
+        let on_gpu = self.gpu_layers >= self.model.n_layer() && gpu_memory().total > 0;
+        on_gpu && experts == 0
+    }
+
     /// The loaded model, for a batch scheduler to run a context of its own on
     /// another thread. Its memory goes once both have let go of it.
     pub(crate) fn shared_model(&self) -> Arc<LlamaModel> {
@@ -1303,5 +1316,40 @@ mod kv_size_model_tests {
         let model = LlamaModel::load_from_file(shared_backend(), &path, &LlamaModelParams::default()).unwrap();
         // 24 layers × 2 KV heads × (64 + 64) × 2 bytes, 896 / 14 = 64.
         assert_eq!(kv_bytes_per_token(&model), 12_288);
+    }
+}
+
+#[cfg(test)]
+mod extra_token_model_tests {
+    use super::*;
+
+    fn cheap(path: &Path, gpu_layers: u32) -> bool {
+        let params = BackendLoadParams {
+            n_ctx: 512,
+            n_gpu_layers: Some(gpu_layers),
+            memory_budget: 0,
+            #[cfg(feature = "vision")]
+            mmproj_path: None,
+        };
+        let model = LlamaCppBackend.load_model(path, params).unwrap();
+        model.as_any().downcast_ref::<LlamaCppModel>().unwrap().extra_tokens_are_cheap()
+    }
+
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn extra_tokens_are_cheap_only_with_every_layer_on_a_gpu() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".spindll/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf");
+        // It has 24 layers.
+        assert!(!cheap(&path, 0) && !cheap(&path, 23));
+        assert_eq!(cheap(&path, 24), gpu_memory().total > 0);
+    }
+
+    /// `SPINDLL_MOE_GGUF` names the model.
+    #[test]
+    #[ignore] // requires a downloaded model: cargo test -- --ignored
+    fn extra_tokens_are_not_cheap_in_a_mixture_of_experts() {
+        let path = std::env::var("SPINDLL_MOE_GGUF").expect("set SPINDLL_MOE_GGUF to a mixture-of-experts GGUF");
+        assert!(!cheap(Path::new(&path), 999));
     }
 }
